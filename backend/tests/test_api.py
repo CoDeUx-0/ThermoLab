@@ -169,3 +169,23 @@ def test_block_spatial_run_and_report(client):
     for bad_layer in ({"thickness_m": 0, "k_w_mk": 1}, {"thickness_m": 0.001, "k_w_mk": -1}):
         assert client.post(f"/api/projects/{pid}/spatial", json={**layered, "layers": [bad_layer]}).status_code == 422
     assert client.post(f"/api/projects/{pid}/spatial", json={**layered, "heat_area_fraction": 0}).status_code == 422
+
+
+def test_cutouts_round_trip_and_report(client):
+    p = client.post("/api/projects", json={"template": "demo"}).json()
+    pid = p["id"]
+    doc = client.get(f"/api/projects/{pid}").json()
+    pcb = next(c for c in doc["components"] if c["id"] == "pcb")
+    pcb["cutouts"] = [{"shape": "circle", "center_x_m": 0.005, "center_y_m": 0.005, "width_m": 0.0032},
+                      {"shape": "rect", "center_x_m": 0.18, "center_y_m": 0.13, "width_m": 0.04, "height_m": 0.03}]
+    assert client.put(f"/api/projects/{pid}", json=doc).status_code == 200
+    saved = client.get(f"/api/projects/{pid}").json()
+    assert len(next(c for c in saved["components"] if c["id"] == "pcb")["cutouts"]) == 2
+    steady = client.post(f"/api/projects/{pid}/runs", json={"type": "steady"}).json()
+    assert steady["result"]["status"] == "converged"
+    run = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "cells_long": 60}).json()
+    assert run["result"]["removed_cells"] > 0
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": run["id"]})
+    assert rep.status_code == 200 and "Cut-out cells removed" in rep.text
+    bad = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "model": "block"})
+    assert bad.status_code == 422

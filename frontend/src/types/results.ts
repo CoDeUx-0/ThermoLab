@@ -214,7 +214,7 @@ export type BlockFace = 'xmin' | 'xmax' | 'ymin' | 'ymax' | 'zmin' | 'zmax'
 /** Internal layer of a 3D block, stacked from the heat-input face inward */
 export interface LayerSpec { name: string; thickness_m: number; k_w_mk: number; heated?: boolean }
 export interface SpatialTarget {
-  ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number
+  ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number; cutouts?: number
   /** default model, and the models that apply (plate only when the part is thin) */
   model: SpatialModel; models: SpatialModel[]
 }
@@ -249,7 +249,7 @@ export interface SpatialSlice {
   cells: [number, number]
   x_m: number[]
   y_m: number[]
-  temperature_k: number[][]
+  temperature_k: (number | null)[][]
   /** block face this layer lies on (footprints on it are drawn), null for interior layers and sections */
   face: BlockFace | null
 }
@@ -276,8 +276,10 @@ export interface SpatialResult {
   cells: [number, number]
   x_m: number[]
   y_m: number[]
-  /** rows = y (ny), columns = x (nx), kelvin */
-  temperature_k: number[][]
+  /** rows = y (ny), columns = x (nx), kelvin; null where the cell is cut out of the part */
+  temperature_k: (number | null)[][]
+  /** cells removed by component cut-outs (plate model) */
+  removed_cells?: number
   stats: {
     min_k: number; max_k: number; mean_k: number; hotspot_m: [number, number]
     hotspot_3d_m?: [number, number, number]; through_thickness_max_k?: number; thinnest_axis?: 'x' | 'y' | 'z'

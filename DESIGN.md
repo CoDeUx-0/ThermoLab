@@ -87,10 +87,20 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
     - Empty state: one line explaining what layers add.
     - Add layer: a select of typical-property presets. A footnote says thicknesses come from the package drawing.
     - Heated area: % field with the hint "Centred patch, same aspect ratio as the face".
+- **Cut-outs** (removed cells): transparent in the field image over a `bg` diagonal hatch, so a hole never reads as a cold temperature. The map legend adds a hatched "cut-out" swatch, and the probe reads "cut-out" there.
 - **Coupling control**:
   - A segmented One-way / Two-way control. Heat-sink bases show "One-way only" with a tooltip explaining why.
   - The primary button reads "Solve coupled" in two-way mode.
 - **Corrected temperatures block**: sits under the map. Each component shows network vs coupled temperature; Δ is `danger` when hotter and `ok` when cooler. Status uses the labelled `StatusChip`, so colour is never the only carrier. The block states that the steady run is unchanged.
+
+## Cut-outs editor (Inspector)
+- Section "Cut-outs · n" with two ghost actions: **+ Hole** (Ø 3.2 mm mounting hole, 4 mm in from the front-left corner) and **+ Rect** (10 × 10 mm, centred).
+- Empty state: one line on what cut-outs change.
+- Each cut-out is a bordered row: title, Circle/Rect segmented control, remove icon button (labelled "Remove cut-out n"). Fields: centre from left, centre from front, then diameter, or width and height.
+- Error: the row border turns `danger` and an `role="alert"` line gives the reason (size not positive, or entirely outside the part). The backend rejects the same cases.
+- Summary: solid area vs the full footprint in mm² and %. It turns `danger` below 5 %. It also says the 3D block model is unavailable for parts with cut-outs.
+- **Canvas (top view):** cut-outs are drawn as openings onto the cavity floor, clipped to the part, with an outline in the part's stroke (accent when selected). Part labels keep a halo in the part's fill so a hole under the text does not break it. Hover over a hole reads "cut-out".
+- **3D:** the part is extruded from its outline (polygon difference), so holes and notches show in every mode.
 
 ## Layout
 Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 220 px (resizable, collapsible). Canvas fills the rest.
@@ -111,4 +121,6 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — Two-way coupling results live in the spatial run, not the steady run. Rationale: the inputs are identical, so overwriting the steady run would break the input-hash contract and make the headline numbers depend on which part was last refined.
 - 2026-11-28 — A spatial field is shown only when it was solved from the steady run on screen and the inputs are unchanged (spec §7.3). Fields are never interpolated from lumped nodes.
 - 2026-11-28 — Internal layers and the heated patch are sub-model inputs stored with the spatial run request, not component properties. Rationale: they are a refinement study of one part; keeping them out of the project leaves the steady input hash and every other result unchanged.
+- 2026-11-28 — Cut-outs are component geometry (stored with the part and part of the input hash), not a sub-model input. Rationale: they change the lumped areas and mass, so every result depends on them. Empty lists are dropped from the hash so older runs stay current.
+- 2026-11-28 — Removed cells are shown as hatched openings, never coloured. Rationale: a hole has no temperature; colouring it with the scale's low end would read as a cold spot.
 - 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.

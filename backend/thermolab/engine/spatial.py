@@ -33,7 +33,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..model import Project
-from . import fv2d
+from . import fv2d, outline
 from .enclosure import _box, cavity_size, resolve_materials, sink_box
 from .properties import conductivity_at
 
@@ -61,9 +61,13 @@ def spatial_targets(project: Project) -> list[dict]:
         t = c.size_m.z
         span = min(c.size_m.x, c.size_m.y)
         ratio = t / span if span > 0 else float("inf")
-        models = (["plate"] if ratio <= PLATE_LIMIT else []) + ["block"]
+        if c.cutouts:  # only the plate model represents cut-outs (with a thickness warning when thick)
+            models, default = ["plate"], "plate"
+        else:
+            models = (["plate"] if ratio <= PLATE_LIMIT else []) + ["block"]
+            default = "plate" if ratio <= PLATE_RATIO else "block"
         out.append({"ref": f"component:{c.id}", "name": c.name, "kind": "component", "thickness_m": t,
-                    "model": "plate" if ratio <= PLATE_RATIO else "block", "models": models})
+                    "model": default, "models": models, "cutouts": len(c.cutouts)})
     for h in project.heat_sinks:
         out.append({"ref": f"heatsink:{h.id}", "name": h.name, "kind": "heatsink", "thickness_m": h.base_thickness_m,
                     "model": "plate", "models": ["plate"]})
@@ -149,8 +153,13 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
     nx, ny = _grid(lx, ly, cells_long)
     m = resolve_materials(project)[P.material_id]
     kfn, kdep = _k_fn(m, k_override)
-    area = lx * ly
-    cell_area = area / (nx * ny)
+    cell_area = lx * ly / (nx * ny)
+    solid = outline.solid_fraction(P, nx, ny)
+    act = solid >= 0.5  # cells at least half solid carry the plate; the rest are cut out
+    actf = act.astype(float)
+    area = float(act.sum() * cell_area)  # plate area on the grid
+    if P.cutouts and not act.any():
+        raise SpatialError(f"{P.name}: the cut-outs leave no solid cell on this grid; use more cells")
 
     # footprints of parts touching the plate's top / bottom face (local plate coordinates)
     touching: dict[str, tuple[np.ndarray, float, str, tuple]] = {}
@@ -160,7 +169,9 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
         r = _clip_rect(x0 - lo[0], x1 - lo[0], y0 - lo[1], y1 - lo[1], lx, ly)
         if r[1] <= r[0] or r[3] <= r[2]:
             return
-        mk = fv2d.rect_mask(lx, ly, nx, ny, *r)
+        mk = fv2d.rect_mask(lx, ly, nx, ny, *r) * actf
+        if mk.sum() <= 0:
+            return  # entirely over a cut-out
         touching[ref] = (mk, float(mk.sum() * cell_area), side, r)
         cover[side] += mk
 
@@ -179,6 +190,7 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
 
     loads: list[fv2d.Load] = []
     bcs: dict[str, fv2d.EdgeBC] = {}
+    hole_h, T_hole = 0.0, None
     footprints = []
     uniform_named = []
     for e in steady["edges"]:
@@ -189,7 +201,7 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
         if other.startswith("junction:"):
             continue  # own power is applied as a source below
         if e["id"] == f"conv:comp:{cid}":
-            T_air = T[other]
+            T_air = T_hole = T[other]
             for f in e["calc"].get("faces", []):
                 h = f.get("h_w_m2k") or 0.0
                 exposed = f.get("exposed_area_m2") or 0.0
@@ -197,14 +209,21 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
                     continue
                 face = f["face"]
                 if face in ("top", "bottom"):
-                    free = np.clip(1.0 - cover[face], 0.0, 1.0)
+                    free = np.clip(1.0 - cover[face], 0.0, 1.0) * actf
                     if free.sum() * cell_area < 1e-12:
-                        free = np.ones((ny, nx))
+                        free = actf
                     g = h * free * (exposed / (free.sum() * cell_area))  # rescaled to the lumped exposed area
                     loads.append(fv2d.Load(f"Convection, {face} face", g, T_air))
+                elif face == "cutouts":
+                    fx, fy = fv2d.wall_faces(act)
+                    wall = (fx * ly / ny + fy * lx / nx) * t  # staircase wall area on this grid
+                    if wall > 0:
+                        hole_h = h * exposed / wall  # rescaled to the lumped hole-wall area
                 else:
-                    face_area = (ly if face in ("left", "right") else lx) * t
-                    bcs[SIDE_FOR_FACE[face]] = fv2d.EdgeBC("convection", T_air, h * exposed / face_area)
+                    sl = {"left": act[:, 0], "right": act[:, -1], "front": act[0, :], "back": act[-1, :]}[face]
+                    face_area = float(sl.sum()) * (ly / ny if face in ("left", "right") else lx / nx) * t
+                    if face_area > 0:
+                        bcs[SIDE_FOR_FACE[face]] = fv2d.EdgeBC("convection", T_air, h * exposed / face_area)
             continue
         G = e["conductance_w_k"]
         if other in touching:
@@ -220,16 +239,18 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
             footprints.append(fp)
             continue
         if G > 0:
-            loads.append(fv2d.Load(e["label"], np.full((ny, nx), G / area), T[other]))
+            loads.append(fv2d.Load(e["label"], actf * G / area, T[other]))
             uniform_named.append(e["label"])
-    src = np.full((ny, nx), P.power_w / area)
+    src = actf * P.power_w / area
     for f in footprints:
         if f["coupling"] == "heat_flow":
             src = src + f["lumped_heat_in_w"] * f["mask"] / (f["mask"].sum() * cell_area)
     for s in "wesn":
         bcs.setdefault(s, fv2d.EdgeBC("adiabatic"))
     pp = fv2d.PlateProblem(lx=lx, ly=ly, nx=nx, ny=ny, thickness=t, conductivity=kfn, loads=loads,
-                           source_w_m2=src, edges=bcs, k_temperature_dependent=kdep)
+                           source_w_m2=src, edges=bcs, k_temperature_dependent=kdep,
+                           active=act if P.cutouts else None, hole_h_w_m2k=hole_h, hole_temperature_k=T_hole,
+                           solid_fraction=solid if P.cutouts else None)
     assumptions = [
         "Two-dimensional in-plane conduction (cell-centred finite volume, second order); temperature uniform "
         f"through the {t * 1e3:.2f} mm thickness.",
@@ -243,6 +264,12 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
     ]
     if P.power_w > 0:
         assumptions.append(f"{P.name}'s own {P.power_w:g} W is applied as a uniform areal source.")
+    if P.cutouts:
+        assumptions.append(
+            f"{len(P.cutouts)} cut-out(s) through the plate: grid cells at least half cut out are removed (a staircase "
+            "outline on the grid). Hole and notch walls convect to the internal air with the lumped h of the "
+            "cut-out walls, rescaled so the wall conductance equals the lumped value; footprints and loads act only "
+            "on remaining material.")
     if uniform_named:
         assumptions.append("Connections without a defined location are spread uniformly over the plate: "
                            + "; ".join(uniform_named) + ".")
@@ -317,11 +344,44 @@ def _sink_plate(project, steady, T, labels, hid, cells_long, k_override):
 
 # ------------------------------------------------------------------------------------------
 def _coarse(pp: fv2d.PlateProblem) -> fv2d.PlateProblem:
+    if pp.active is None:
+        return fv2d.PlateProblem(
+            lx=pp.lx, ly=pp.ly, nx=pp.nx // 2, ny=pp.ny // 2, thickness=pp.thickness, conductivity=pp.conductivity,
+            loads=[fv2d.Load(ld.name, fv2d.coarsen(ld.g), ld.temperature_k) for ld in pp.loads],
+            source_w_m2=fv2d.coarsen(pp.source_w_m2) if pp.source_w_m2 is not None else None,
+            edges=pp.edges, k_temperature_dependent=pp.k_temperature_dependent)
+    # cut-outs: the coarse outline is re-derived from the solid fraction; every exchange keeps its fine-grid total
+    af = pp.active.astype(float)
+    solid_c = fv2d.coarsen(pp.solid_fraction)
+    act_c = solid_c >= 0.5
+    if not act_c.any():
+        act_c = solid_c >= solid_c.max()
+    acf = act_c.astype(float)
+
+    def keep_total(fine):
+        c = fv2d.coarsen(fine * af) * acf
+        tf, tc = float((fine * af).sum()), float(c.sum()) * 4
+        return c * (tf / tc) if tc > 0 else c
+
+    fx, fy = fv2d.wall_faces(pp.active)
+    cx, cy = fv2d.wall_faces(act_c)
+    dx, dy = pp.lx / pp.nx, pp.ly / pp.ny
+    wf, wc = fx * dy + fy * dx, cx * 2 * dy + cy * 2 * dx
+    edges = {}
+    for side, bc in pp.edges.items():
+        if bc.kind == "convection":
+            sl = {"w": (slice(None), 0), "e": (slice(None), -1), "s": (0, slice(None)), "n": (-1, slice(None))}[side]
+            nf, nc = pp.active[sl].sum(), act_c[sl].sum() * 2
+            edges[side] = fv2d.EdgeBC("convection", bc.temperature_k, bc.h_w_m2k * nf / nc if nc else 0.0)
+        else:
+            edges[side] = bc
     return fv2d.PlateProblem(
         lx=pp.lx, ly=pp.ly, nx=pp.nx // 2, ny=pp.ny // 2, thickness=pp.thickness, conductivity=pp.conductivity,
-        loads=[fv2d.Load(ld.name, fv2d.coarsen(ld.g), ld.temperature_k) for ld in pp.loads],
-        source_w_m2=fv2d.coarsen(pp.source_w_m2) if pp.source_w_m2 is not None else None,
-        edges=pp.edges, k_temperature_dependent=pp.k_temperature_dependent)
+        loads=[fv2d.Load(ld.name, keep_total(ld.g), ld.temperature_k) for ld in pp.loads],
+        source_w_m2=keep_total(pp.source_w_m2) if pp.source_w_m2 is not None else None,
+        edges=edges, k_temperature_dependent=pp.k_temperature_dependent, active=act_c,
+        hole_h_w_m2k=pp.hole_h_w_m2k * (wf / wc) if wc else 0.0, hole_temperature_k=pp.hole_temperature_k,
+        solid_fraction=solid_c)
 
 
 def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
@@ -334,7 +394,8 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
     if not sol.converged:
         warnings.append("The conductivity iteration did not converge; the field is not valid.")
     cs = fv2d.solve_plate(_coarse(pp), initial_k=T[node])
-    d = float(np.max(np.abs(fv2d.coarsen(sol.T) - cs.T)))
+    diff = np.abs(fv2d.coarsen(sol.T) - cs.T)
+    d = float(np.nanmax(diff)) if np.isfinite(diff).any() else 0.0
     grid = {"coarse_cells": [pp.nx // 2, pp.ny // 2], "max_difference_k": d, "estimated_error_k": d / 3}
     if d / 3 > 0.5:
         warnings.append(f"Estimated discretisation error {d / 3:.2f} K: increase the number of cells.")
@@ -344,13 +405,14 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
         warnings.append(f"Thickness is {100 * t / span:.0f} % of the plate span: through-thickness gradients may be "
                         "significant and the thin-plate assumption is questionable.")
     cell_area = pp.lx * pp.ly / (pp.nx * pp.ny)
-    load_heat = [float(np.sum(ld.g * cell_area * (sol.T - ld.temperature_k))) for ld in pp.loads]  # >0 = out
-    mean = float(sol.T.mean())
+    load_heat = [float(np.nansum(ld.g * cell_area * (sol.T - ld.temperature_k))) for ld in pp.loads]  # >0 = out
+    Tf = np.nan_to_num(sol.T, nan=0.0)
+    mean = float(np.nanmean(sol.T))
     lumped = T[node]
     out_fp = []
     for f in footprints:
         mk = f["mask"]
-        fmean = float((sol.T * mk).sum() / mk.sum())
+        fmean = float((Tf * mk).sum() / mk.sum())
         q = f["lumped_heat_in_w"] if f["coupling"] == "heat_flow" else -load_heat[f["load"]]
         r_sp = (fmean - mean) / q if abs(q) > 1e-6 else None
         x0, x1, y0, y1 = f["rect"]
@@ -363,7 +425,7 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
         out_fp.append({
             "name": f["name"], "ref": f["ref"], "side": f["side"], "contact_area_m2": f["contact_area_m2"],
             "coupling": f["coupling"], "heat_in_w": q, "lumped_heat_in_w": f["lumped_heat_in_w"],
-            "mean_temperature_k": fmean, "max_temperature_k": float(sol.T[mk > 0].max()),
+            "mean_temperature_k": fmean, "max_temperature_k": float(np.nanmax(sol.T[mk > 0])),
             "rise_above_plate_mean_k": fmean - mean, "spreading_resistance_k_w": r_sp,
             "lumped_spreading_k_w": f.get("lumped_spreading_k_w"),
             "rect_m": [origin[0] + x0, origin[1] + y0, origin[0] + x1, origin[1] + y1],
@@ -375,15 +437,16 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
                          f"take other paths, so {f['name']} is between 0 and {fmean - lumped:.1f} K hotter than "
                          f"the lumped result. To quantify, add {r_sp:.2f} K/W in series with the connection and "
                          "re-run the steady solve.")
-    if abs(mean - lumped) > max(0.5, 0.05 * float(sol.T.max() - sol.T.min())):
+    if abs(mean - lumped) > max(0.5, 0.05 * float(np.nanmax(sol.T) - np.nanmin(sol.T))):
         notes.append(f"The plate mean ({mean - C0:.1f} °C) differs from the lumped {name} temperature "
                      f"({lumped - C0:.1f} °C) by {mean - lumped:+.1f} K: surface exchange is not uniform over the "
                      "plate, which a single lumped node cannot represent.")
-    j = int(np.argmax(sol.T))
+    j = int(np.nanargmax(sol.T))
     iy, ix = divmod(j, pp.nx)
     src = pp.source_w_m2 if pp.source_w_m2 is not None else np.zeros_like(sol.T)
-    heat_in = (float(np.clip(src, 0, None).sum() * cell_area) + sum(max(0.0, -q) for q in load_heat)
-               + sum(max(0.0, -v) for v in sol.edge_heat_w.values()))
+    act = np.isfinite(sol.T)
+    heat_in = (float(np.clip(src * act, 0, None).sum() * cell_area) + sum(max(0.0, -q) for q in load_heat)
+               + sum(max(0.0, -v) for v in sol.edge_heat_w.values()) + max(0.0, -sol.hole_heat_w))
     return {
         "type": "spatial", "model": "plate",
         "status": "converged" if sol.converged else "failed",
@@ -392,9 +455,12 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
                   "solve (SciPy SuperLU); Picard iteration for k(T)",
         "plane_axes": list(axes), "origin_m": [float(origin[0]), float(origin[1])],
         "size_m": [pp.lx, pp.ly], "thickness_m": t, "cells": [pp.nx, pp.ny],
-        "x_m": sol.x.tolist(), "y_m": sol.y.tolist(), "temperature_k": sol.T.tolist(),
+        "x_m": sol.x.tolist(), "y_m": sol.y.tolist(),
+        "temperature_k": [[None if np.isnan(v) else float(v) for v in row] for row in sol.T] if not act.all()
+                         else sol.T.tolist(),
+        "removed_cells": int((~act).sum()),
         "stats": {
-            "min_k": float(sol.T.min()), "max_k": float(sol.T.max()), "mean_k": mean,
+            "min_k": float(np.nanmin(sol.T)), "max_k": float(np.nanmax(sol.T)), "mean_k": mean,
             "hotspot_m": [float(origin[0] + sol.x[ix]), float(origin[1] + sol.y[iy])],
             "lumped_temperature_k": lumped, "mean_minus_lumped_k": mean - lumped,
             "energy_balance_error": sol.energy_balance_error, "iterations": sol.iterations,
@@ -402,6 +468,7 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
         },
         "exchanges": [{"name": ld.name, "heat_out_w": q} for ld, q in zip(pp.loads, load_heat)]
                      + [{"name": f"{EDGE_NAME[s]} edge", "heat_out_w": v} for s, v in sol.edge_heat_w.items()]
+                     + ([{"name": "Cut-out walls", "heat_out_w": sol.hole_heat_w}] if pp.hole_h_w_m2k > 0 else [])
                      + [{"name": f"Footprint: {f['name']}", "heat_out_w": -f["lumped_heat_in_w"]}
                         for f in footprints if f["coupling"] == "heat_flow"],
         "footprints": out_fp,

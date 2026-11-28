@@ -469,6 +469,16 @@ function FieldMap({ f }: { f: SpatialResult }) {
       <svg ref={svgRef} width={W} height={H} tabIndex={0} role="img" className="rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-accent"
         aria-label={`Temperature field of ${f.name}: ${degC(lo)} to ${degC(hi)} °C${hot ? `, hot spot at ${f.plane_axes[0]} ${fmt(hot[0] * 1e3, 1)} mm, ${f.plane_axes[1]} ${fmt(hot[1] * 1e3, 1)} mm` : ''}. Focus and use the arrow keys to read temperatures${hot ? '; Home jumps to the hot spot' : ''}.`}
         onPointerMove={onMove} onPointerLeave={() => setProbe(null)} onKeyDown={onKey} onBlur={() => setProbe(null)}>
+        {(f.removed_cells ?? 0) > 0 && (
+          <>
+            <defs>
+              <pattern id={`cut-${f.target}`} width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                <line x1="0" y1="0" x2="0" y2="6" strokeWidth="1" style={{ stroke: 'var(--color-line-strong)' }} />
+              </pattern>
+            </defs>
+            <rect x={ox} y={T} width={pw} height={ph} fill={`url(#cut-${f.target})`} />
+          </>
+        )}
         <image href={url} x={ox} y={T} width={pw} height={ph} preserveAspectRatio="none" style={{ imageRendering: nx >= 80 ? 'auto' : 'pixelated' }} />
         {isoSegs.map(({ v, segs }) => <path key={v} d={isoPath(segs)} fill="none" strokeWidth={0.75} style={{ stroke: 'var(--color-bg)', strokeOpacity: 0.55 }} pointerEvents="none" />)}
         {f.footprints.map((p) => {
@@ -490,7 +500,7 @@ function FieldMap({ f }: { f: SpatialResult }) {
           <g pointerEvents="none">
             <line x1={ci(probe.i)} x2={ci(probe.i)} y1={T} y2={T + ph} strokeWidth={0.75} style={{ stroke: 'var(--color-fg)', strokeOpacity: 0.5 }} />
             <line x1={ox} x2={ox + pw} y1={cj(probe.j)} y2={cj(probe.j)} strokeWidth={0.75} style={{ stroke: 'var(--color-fg)', strokeOpacity: 0.5 }} />
-            <circle cx={ci(probe.i)} cy={cj(probe.j)} r={3} strokeWidth={1.25} style={{ fill: thermalColor((probeT! - lo) / (hi - lo)), stroke: 'var(--color-fg)' }} />
+            <circle cx={ci(probe.i)} cy={cj(probe.j)} r={3} strokeWidth={1.25} style={{ fill: probeT === null ? 'var(--color-bg)' : thermalColor((probeT - lo) / (hi - lo)), stroke: 'var(--color-fg)' }} />
           </g>
         )}
         {/* axes (mm, enclosure cavity coordinates) */}
@@ -515,9 +525,10 @@ function FieldMap({ f }: { f: SpatialResult }) {
       </svg>
       <div className="mt-1 flex min-h-4 flex-wrap items-center gap-x-3 text-[11px] text-fg-muted" aria-live="polite">
         {probe ? (
-          <span className="tabular-nums text-fg">{f.plane_axes[0]} {fmt(probeX * 1e3, 1)} mm · {f.plane_axes[1]} {fmt(probeY * 1e3, 1)} mm · <b className="font-medium">{degC(probeT, 2)} °C</b></span>
+          <span className="tabular-nums text-fg">{f.plane_axes[0]} {fmt(probeX * 1e3, 1)} mm · {f.plane_axes[1]} {fmt(probeY * 1e3, 1)} mm · <b className="font-medium">{probeT === null ? 'cut-out' : `${degC(probeT, 2)} °C`}</b></span>
         ) : <span>Hover the map, or focus it and use the arrow keys, to read temperatures{hot ? ' (Home: hot spot)' : ''}.</span>}
         <span className="ml-auto flex items-center gap-3 text-fg-subtle">
+          {(f.removed_cells ?? 0) > 0 && <span className="flex items-center gap-1"><svg width="12" height="10" aria-hidden><rect x="0.5" y="0.5" width="11" height="9" fill={`url(#cut-${f.target})`} style={{ stroke: 'var(--color-line-strong)' }} /></svg>cut-out</span>}
           {f.footprints.length > 0 && <span className="flex items-center gap-1"><svg width="14" height="8" aria-hidden><line x1="0" y1="4" x2="14" y2="4" strokeWidth="1" strokeDasharray="4 3" style={{ stroke: 'var(--color-fg)' }} /></svg>footprint</span>}
           {hot && <span className="flex items-center gap-1"><svg width="10" height="10" aria-hidden><circle cx="5" cy="5" r="3.5" fill="none" strokeWidth="1.25" style={{ stroke: 'var(--color-fg)' }} /></svg>hot spot</span>}
           {levels.length > 1 && <span>isotherms every {fmt(levels[1] - levels[0], levels[1] - levels[0] < 1 ? 2 : 1)} K</span>}

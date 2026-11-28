@@ -14,6 +14,7 @@ import { C0, CFM_M3S, fmt } from '../lib/units'
 import { Button, Empty, Icon, IconButton, Segmented } from './ui'
 import { KIND_FILL, KIND_STROKE, Legend, ViewSwitch } from './Canvas2D'
 import { sinkBounds, sinkParts, ventBox, ventEffectiveArea, type Box } from '../lib/cooling'
+import { outlinePolygons } from '../lib/outline'
 
 type Ax = 'x' | 'y' | 'z'
 type WallMode = 'cutaway' | 'xray' | 'solid'
@@ -78,6 +79,21 @@ function boxMesh(min: THREE.Vector3, max: THREE.Vector3, mat: THREE.Material) {
   const geo = new THREE.BoxGeometry(Math.max(s.x, 0.05), Math.max(s.y, 0.05), Math.max(s.z, 0.05))
   const mesh = new THREE.Mesh(geo, mat)
   mesh.position.copy(min).add(s.multiplyScalar(0.5))
+  return mesh
+}
+
+/** Component body: a box, or with cut-outs the extruded plan outline (holes and notches through z). */
+function componentMesh(c: Component, p: THREE.Vector3, s: THREE.Vector3, mat: THREE.Material) {
+  if (!(c.cutouts ?? []).length) return boxMesh(p, p.clone().add(s), mat)
+  const shapes = outlinePolygons(c).map((poly) => {
+    const toV = (ring: [number, number][]) => ring.map(([x, y]) => new THREE.Vector2(x * 1000, y * 1000))
+    const shape = new THREE.Shape(toV(poly[0]))
+    shape.holes = poly.slice(1).map((r) => new THREE.Path(toV(r)))
+    return shape
+  })
+  const geo = new THREE.ExtrudeGeometry(shapes, { depth: Math.max(s.z, 0.05), bevelEnabled: false, curveSegments: 1 })
+  const mesh = new THREE.Mesh(geo, mat)
+  mesh.position.copy(p)
   return mesh
 }
 
@@ -399,7 +415,7 @@ export default function Viewport3D({ resultsMode = false }: { resultsMode?: bool
       const res = resById.get(c.id)
       const color = showResults && res ? thermalColor(frac(res.case_temperature_k)) : KIND_FILL[c.kind] ?? KIND_FILL.generic
       const mat = new THREE.MeshLambertMaterial({ color, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 })
-      const mesh = boxMesh(p, p.clone().add(s), mat)
+      const mesh = componentMesh(c, p, s, mat)
       const key = `component:${c.id}`
       const exceeded = showResults && res?.status === 'exceeded'
       const bad = overlapping.has(c.id)

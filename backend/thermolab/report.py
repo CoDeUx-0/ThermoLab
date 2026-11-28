@@ -352,6 +352,8 @@ def _spatial_section(run: dict) -> str:
         ["Lumped node temperature (°C)", _c(st["lumped_temperature_k"])],
         ["Hot spot (mm)", hot_txt],
     ]
+    if s.get("removed_cells"):
+        rows.append(["Cut-out cells removed", f"{s['removed_cells']} of {s['cells'][0] * s['cells'][1]}"])
     if block:
         rows.append([f"Through-thickness difference, max across {st['thinnest_axis']} (K)", f"{st['through_thickness_max_k']:.2f}"])
         hi = s.get("heat_input")
@@ -425,7 +427,10 @@ def _svg_field(s: dict, max_cols: int = 80) -> str:
     rects = []
     for j in range(0, ny, step):
         for i in range(0, nx, step):
-            blk = [T[jj][ii] for jj in range(j, min(ny, j + step)) for ii in range(i, min(nx, i + step))]
+            blk = [T[jj][ii] for jj in range(j, min(ny, j + step)) for ii in range(i, min(nx, i + step))
+                   if T[jj][ii] is not None]
+            if len(blk) * 2 < min(step, ny - j) * min(step, nx - i):
+                continue  # cut out: left blank
             v = sum(blk) / len(blk)
             w, hh = cw * min(step, nx - i), ch * min(step, ny - j)
             # y up: row 0 at the bottom

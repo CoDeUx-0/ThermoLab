@@ -1,8 +1,9 @@
 import { useMemo } from 'react'
 import { useMaterials, useStale, useWS, newId } from '../store/workspace'
-import { FACES, type Component, type ComponentKind, type Connection, type FaceName, type Material, type Project } from '../types/project'
+import { FACES, type Component, type ComponentKind, type Connection, type Cutout, type FaceName, type Material, type Project } from '../types/project'
+import { cutoutIssue, solidArea } from '../lib/outline'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
-import { Button, Empty, Grid, Icon, Kbd, NumberField, PanelHeader, ReadOnly, Section, Select, StatusChip, TextField, Toggle } from './ui'
+import { Button, Empty, Grid, Icon, IconButton, Kbd, NumberField, PanelHeader, ReadOnly, Section, Segmented, Select, StatusChip, TextField, Toggle } from './ui'
 import { AirflowPathSection, FanInspector, HeatSinkInspector, VentInspector, addHeatSink } from './CoolingInspectors'
 
 const KINDS: { value: ComponentKind; label: string }[] = [
@@ -226,7 +227,7 @@ function ComponentInspector({ c }: { c: Component }) {
   const set = (fn: (x: Component) => void) => update((d) => { const x = d.components.find((k) => k.id === c.id); if (x) fn(x) })
   const res = steady?.result.status === 'converged' ? steady.result.components.find((r) => r.id === c.id) : undefined
   const m = mats.find((x) => x.id === c.material_id)
-  const vol = c.size_m.x * c.size_m.y * c.size_m.z
+  const vol = useMemo(() => solidArea(c) * c.size_m.z, [c])
 
   return (
     <div>
@@ -257,6 +258,7 @@ function ComponentInspector({ c }: { c: Component }) {
           ))}
         </Grid>
       </Section>
+      <CutoutsSection c={c} set={set} />
       <Section title="Thermal">
         <NumberField label="Heat generation" unit={U.W} value={c.power_w} min={0} digits={3} step={0.5}
           onCommit={(v) => set((x) => { x.power_w = v! })} />
@@ -298,6 +300,56 @@ function ComponentInspector({ c }: { c: Component }) {
       <SinksOn c={c} />
       <ConnectionsOf ref_={`component:${c.id}`} />
     </div>
+  )
+}
+
+function CutoutsSection({ c, set }: { c: Component; set: (fn: (x: Component) => void) => void }) {
+  const cuts = c.cutouts ?? []
+  const area = useMemo(() => solidArea(c), [c])
+  const full = c.size_m.x * c.size_m.y
+  const add = (shape: Cutout['shape']) => set((x) => {
+    const r = 0.0016 + 0.0024 // default: 3.2 mm mounting hole 4 mm in from the front-left corner
+    x.cutouts = [...(x.cutouts ?? []), shape === 'circle'
+      ? { shape, center_x_m: Math.min(r, x.size_m.x / 2), center_y_m: Math.min(r, x.size_m.y / 2), width_m: Math.min(0.0032, 0.5 * Math.min(x.size_m.x, x.size_m.y)), height_m: 0 }
+      : { shape, center_x_m: x.size_m.x / 2, center_y_m: x.size_m.y / 2, width_m: Math.min(0.01, x.size_m.x / 4), height_m: Math.min(0.01, x.size_m.y / 4) }]
+  })
+  const edit = (i: number, fn: (k: Cutout) => void) => set((x) => { const k = x.cutouts?.[i]; if (k) fn(k) })
+  return (
+    <Section title={cuts.length ? `Cut-outs · ${cuts.length}` : 'Cut-outs'} actions={
+      <div className="flex gap-1">
+        <Button size="sm" variant="ghost" icon={<Icon.Plus size={12} />} onClick={() => add('circle')} title="Add a round hole (default Ø 3.2 mm mounting hole)">Hole</Button>
+        <Button size="sm" variant="ghost" icon={<Icon.Plus size={12} />} onClick={() => add('rect')} title="Add a rectangular cut-out, slot or notch">Rect</Button>
+      </div>}>
+      {!cuts.length && <p className="text-xs text-fg-subtle">None. Holes, slots, notches and cut corners through the part change its area, surface and the 2D field.</p>}
+      {cuts.map((k, i) => {
+        const issue = cutoutIssue(c, k)
+        return (
+          <div key={i} className={`space-y-2 rounded-xs border p-2 ${issue ? 'border-danger/50' : 'border-line'}`}>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-fg">Cut-out {i + 1}</span>
+              <Segmented ariaLabel={`Cut-out ${i + 1} shape`} size="sm" value={k.shape}
+                onChange={(v) => edit(i, (x) => { x.shape = v; if (v === 'rect' && !(x.height_m > 0)) x.height_m = x.width_m })}
+                options={[{ value: 'circle', label: 'Circle' }, { value: 'rect', label: 'Rect' }]} />
+              <IconButton className="ml-auto" label={`Remove cut-out ${i + 1}`} onClick={() => set((x) => { x.cutouts = (x.cutouts ?? []).filter((_, j) => j !== i) })}><Icon.Trash size={12} /></IconButton>
+            </div>
+            <Grid>
+              <NumberField label="Centre from left" unit={U.mm} value={k.center_x_m} digits={2} onCommit={(v) => edit(i, (x) => { x.center_x_m = v! })} />
+              <NumberField label="Centre from front" unit={U.mm} value={k.center_y_m} digits={2} onCommit={(v) => edit(i, (x) => { x.center_y_m = v! })} />
+              <NumberField label={k.shape === 'circle' ? 'Diameter' : 'Width (x)'} unit={U.mm} value={k.width_m} min={0} minExclusive digits={2}
+                onCommit={(v) => edit(i, (x) => { x.width_m = v! })} />
+              {k.shape === 'rect' && <NumberField label="Height (y)" unit={U.mm} value={k.height_m} min={0} minExclusive digits={2}
+                onCommit={(v) => edit(i, (x) => { x.height_m = v! })} />}
+            </Grid>
+            {issue && <p className="flex gap-1.5 text-xs text-danger" role="alert"><Icon.Warn size={12} />{issue}</p>}
+          </div>
+        )
+      })}
+      {cuts.length > 0 && (
+        <p className={`text-xs tabular-nums ${area < 0.05 * full ? 'text-danger' : 'text-fg-muted'}`}>
+          Solid area {fmt(area * 1e6, 0)} of {fmt(full * 1e6, 0)} mm² ({fmt((100 * area) / full, 1)} %). May extend past the edge for notches and cut corners. The 3D block model is not available for parts with cut-outs.
+        </p>
+      )}
+    </Section>
   )
 }
 

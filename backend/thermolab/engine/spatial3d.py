@@ -150,6 +150,9 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
     labels = {n["id"]: n["label"] for n in steady["nodes"]}
     if node not in T:
         raise Spatial3DError(f"{P.name}: no lumped result for this component")
+    if P.cutouts:
+        raise Spatial3DError(f"{P.name} has cut-outs, which the 3D block model does not represent yet; use the 2D "
+                             "plate model, or remove the cut-outs for a block estimate")
     if heat_input is not None and heat_input not in HEAT_INPUTS:
         raise Spatial3DError(f"heat input must be one of {', '.join(HEAT_INPUTS)}")
     if P.power_w > 0 and heat_input is None:

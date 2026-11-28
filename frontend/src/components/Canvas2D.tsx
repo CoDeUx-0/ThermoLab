@@ -369,6 +369,8 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
           const fill = showResults && res ? thermalColor(frac) : KIND_FILL[c.kind] ?? KIND_FILL.generic
           const ink = showResults && res ? thermalInk(frac) : '#e7e9ed'
           const isSel = sel?.id === c.id
+          // labels keep a halo in the part's own fill so a cut-out under the text does not break it
+          const halo = (c.cutouts ?? []).length ? { paintOrder: 'stroke' as const, stroke: fill, strokeWidth: 3, strokeLinejoin: 'round' as const } : undefined
           const bad = overlapping.has(c.id)
           const exceeded = showResults && res?.status === 'exceeded'
           const label = field && fieldId === c.id
@@ -393,14 +395,31 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
                   width={Math.max(field.size_m[0] * 1000 * zoom - 1, 1)} height={Math.max(field.size_m[1] * 1000 * zoom - 1, 1)}
                   preserveAspectRatio="none" pointerEvents="none" />
               })()}
+              {view === 'top' && (c.cutouts ?? []).length > 0 && (
+                // through-thickness cut-outs: drawn as openings onto the cavity floor, clipped to the outline
+                <g pointerEvents="none">
+                  <clipPath id={`clip-${c.id}`}><rect x={p0.x} y={p0.y} width={Math.max(w, 1)} height={Math.max(h, 1)} /></clipPath>
+                  <g clipPath={`url(#clip-${c.id})`}>
+                    {(c.cutouts ?? []).map((k, i) => {
+                      const ctr = toScreen(mm(c.position_m.x + k.center_x_m), mm(c.position_m.y + k.center_y_m))
+                      const cw = k.width_m * 1000 * zoom
+                      const style = { fill: '#101318', stroke: isSel ? '#5b9bff' : '#737b87' }
+                      return k.shape === 'circle'
+                        ? <circle key={i} cx={ctr.x} cy={ctr.y} r={Math.max(cw / 2, 0.75)} strokeWidth={1} style={style} />
+                        : <rect key={i} x={ctr.x - cw / 2} y={ctr.y - (k.height_m * 1000 * zoom) / 2} width={Math.max(cw, 0.75)}
+                            height={Math.max(k.height_m * 1000 * zoom, 0.75)} strokeWidth={1} style={style} />
+                    })}
+                  </g>
+                </g>
+              )}
               {bad && <rect x={p0.x} y={p0.y} width={w} height={h} fill="url(#hatch-danger)" opacity={0.5} pointerEvents="none" />}
               {w > 34 && h > 14 && (
-                <text x={p0.x + 4} y={p0.y + 11} fontSize={10} fill={ink} pointerEvents="none" fontWeight={500}>
+                <text x={p0.x + 4} y={p0.y + 11} fontSize={10} fill={ink} pointerEvents="none" fontWeight={500} style={halo}>
                   {clip(c.name, w / 6)}
                 </text>
               )}
               {w > 34 && h > 26 && label && (
-                <text x={p0.x + 4} y={p0.y + 23} fontSize={10} fill={ink} opacity={0.85} pointerEvents="none">
+                <text x={p0.x + 4} y={p0.y + 23} fontSize={10} fill={ink} opacity={0.85} pointerEvents="none" style={halo}>
                   {label}{exceeded ? ' ⚠' : ''}
                 </text>
               )}
@@ -546,7 +565,10 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
             <span className="text-fg font-medium">{c.name}</span>
             <span className="ml-2 text-fg-muted">{fmt(c.power_w, 2)} W · {fmt(mm(c.size_m.x), 1)}×{fmt(mm(c.size_m.y), 1)}×{fmt(mm(c.size_m.z), 1)} mm · z {fmt(mm(c.position_m.z), 1)} mm</span>
             {r && showResults && <span className="ml-2 text-fg">case {fmt(r.case_temperature_k - C0, 1)} °C{r.junction_temperature_k ? ` · junction ${fmt(r.junction_temperature_k - C0, 1)} °C` : ''}</span>}
-            {field && fieldId === c.id && cursor && <span className="ml-2 text-fg">field here {fmt(sampleField(field.temperature_k, field.size_m[0], field.size_m[1], cursor.h / 1000 - field.origin_m[0], cursor.v / 1000 - field.origin_m[1]) - C0, 1)} °C</span>}
+            {field && fieldId === c.id && cursor && (() => {
+              const v = sampleField(field.temperature_k, field.size_m[0], field.size_m[1], cursor.h / 1000 - field.origin_m[0], cursor.v / 1000 - field.origin_m[1])
+              return <span className="ml-2 text-fg">{v === null ? 'cut-out' : `field here ${fmt(v - C0, 1)} °C`}</span>
+            })()}
           </div>
         )
       })()}

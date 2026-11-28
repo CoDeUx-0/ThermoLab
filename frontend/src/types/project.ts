@@ -70,7 +70,13 @@ export interface Component {
   junction_to_case_k_w: number | null
   temperature_limit_k: number | null
   limit_basis: 'case' | 'junction'
+  /** through-thickness openings; centre measured from the component's min corner (x from left, y from front) */
+  cutouts?: Cutout[]
 }
+
+/** Rectangle (width x height) or circle (width = diameter), through the component along z. May extend past
+ * the outline (notch, cut corner). */
+export interface Cutout { shape: 'rect' | 'circle'; center_x_m: number; center_y_m: number; width_m: number; height_m: number }
 
 export interface Layer { material_id: string; thickness_m: number }
 export type ConnectionModel =

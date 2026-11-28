@@ -32,7 +32,7 @@ from itertools import combinations
 
 from .. import materials as matlib
 from ..model import FACES, Component, Material, Project
-from . import air, airflow as af, correlations as corr, heatsink as hsm
+from . import air, airflow as af, correlations as corr, heatsink as hsm, outline
 from .errors import Issue, ModelError
 from .heat_transfer import radiation_conductance
 from .network import Conductor, Node, ThermalNetwork
@@ -162,6 +162,9 @@ def validate(project: Project) -> list[Issue]:
             if not getattr(c.size_m, ax) > 0:
                 err("invalid_geometry", f"{c.name}: {ax}-size must be positive", f"{p}.size_m.{ax}", [c.id])
                 size_ok = False
+        if size_ok:
+            for j, msg in outline.validate_cutouts(c):
+                err("invalid_cutout", f"{c.name}: {msg}", f"{p}.cutouts[{j}]" if j >= 0 else f"{p}.cutouts", [c.id])
         if c.power_w < 0:
             err("invalid_power", f"{c.name}: heat generation cannot be negative", f"{p}.power_w", [c.id])
         if c.junction_to_case_k_w is not None and not c.junction_to_case_k_w > 0:
@@ -514,7 +517,11 @@ def component_faces(c: Component, all_components: list[Component], cavity) -> li
     """Return the six faces of a component box with their area exposed to internal air.
 
     A face is covered where it lies flush against a cavity wall or against another component.
+    Cut-outs (through z) remove area from the top and bottom faces and length from the sides they open;
+    their walls form an extra vertical face "cutouts" (hole and notch walls exposed to air).
     """
+    walls = outline.wall_lengths(c) if c.cutouts else None
+    solid = outline.solid_area(c) if c.cutouts else None
     lo, hi = _box(c)
     size = (c.size_m.x, c.size_m.y, c.size_m.z)
     faces = []
@@ -533,8 +540,12 @@ def component_faces(c: Component, all_components: list[Component], cavity) -> li
                 oplane = ohi[n] if sign < 0 else olo[n]
                 if abs(oplane - plane) < 1e-7:
                     covered += _rect_overlap(lo, hi, olo, ohi, others)
+        if walls is not None:  # cut-outs: scale the box face to the solid part
+            full = area
+            area = solid if n == 2 else walls[name] * size[2]
+            covered *= area / full
         exposed = area - covered
-        if exposed < 1e-9 * area:  # round-off from coincident rectangles
+        if exposed < 1e-9 * max(area, 1e-30):  # round-off from coincident rectangles
             exposed = 0.0
         if n == 2:
             orientation = "horizontal_up" if sign > 0 else "horizontal_down"
@@ -544,6 +555,10 @@ def component_faces(c: Component, all_components: list[Component], cavity) -> li
             length = size[2]
         faces.append({"face": name, "normal_axis": n, "area_m2": area, "exposed_area_m2": exposed,
                       "orientation": orientation, "natural_length_m": length})
+    if walls is not None and walls["cutouts"] > 0:
+        a = walls["cutouts"] * size[2]
+        faces.append({"face": "cutouts", "normal_axis": None, "area_m2": a, "exposed_area_m2": a,
+                      "orientation": "vertical", "natural_length_m": size[2]})
     return faces
 
 
@@ -632,7 +647,7 @@ def build(project: Project, transient=None) -> BuiltModel:
 
     # Internal solids (components + internally mounted heat sinks) reduce the free flow area.
     internal_sinks = [h for h in project.heat_sinks if h.mount.startswith("component:")]
-    solid_volume = sum(c.size_m.x * c.size_m.y * c.size_m.z for c in project.components) + sum(
+    solid_volume = sum(outline.solid_area(c) * c.size_m.z for c in project.components) + sum(
         fin_array(h).solid_volume_m3 for h in internal_sinks)
     cav_volume_ = cav[0] * cav[1] * cav[2]
 
@@ -743,7 +758,7 @@ def build(project: Project, transient=None) -> BuiltModel:
     power_sched = (transient.power_schedules if transient else {}) or {}
     for c in project.components:
         m = mats[c.material_id]
-        vol = c.size_m.x * c.size_m.y * c.size_m.z
+        vol = outline.solid_area(c) * c.size_m.z  # cut-outs remove material
         has_j = c.junction_to_case_k_w is not None
         sched = power_sched.get(c.id)
         sched_fn = _step_fn(c.power_w, [(s.time_s, s.power_w) for s in sched]) if (transient and sched) else None

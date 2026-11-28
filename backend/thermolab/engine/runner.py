@@ -27,6 +27,9 @@ ENERGY_TOLERANCE = 1e-6  # relative
 
 def input_hash(project: Project) -> str:
     data = project.model_dump(mode="json", exclude={"id", "name", "description", "created_at", "updated_at", "archived"})
+    for c in data.get("components", []):  # fields added later hash only when used, so older runs stay current
+        if not c.get("cutouts"):
+            c.pop("cutouts", None)
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
 
 

@@ -116,6 +116,17 @@ class Fan(_Base):
 ComponentKind = Literal["cpu", "gpu", "vrm", "transistor", "battery", "pcb", "heatsink", "generic"]
 
 
+class Cutout(_Base):
+    """Opening through a component along z (mounting hole, slot, notch, cut corner). Position is the centre,
+    measured from the component's minimum corner (x from its left edge, y from its front edge). A circle uses
+    ``width_m`` as its diameter. A cut-out may extend past the outline (notch, cut corner)."""
+    shape: Literal["rect", "circle"] = "rect"
+    center_x_m: float
+    center_y_m: float
+    width_m: float
+    height_m: float = 0.0  # rect only
+
+
 class Component(_Base):
     id: str
     name: str
@@ -127,6 +138,7 @@ class Component(_Base):
     junction_to_case_k_w: float | None = None  # if set, a junction node is modelled
     temperature_limit_k: float | None = None
     limit_basis: Literal["case", "junction"] = "case"
+    cutouts: list[Cutout] = Field(default_factory=list)  # through-thickness openings (plates and boards)
 
 
 class Vent(_Base):

@@ -1,9 +1,10 @@
 import { thermalColor } from './thermal'
 
-/** Cell-centred 2D field helpers (rows = y from min to max, columns = x). */
+/** Cell-centred 2D field helpers (rows = y from min to max, columns = x). null = cell cut out of the part. */
+export type Field = (number | null)[][]
 
 /** RGBA image of the field, one pixel per cell, y up (row 0 at the bottom of the image). */
-export function fieldImageData(T: number[][], lo: number, hi: number): ImageData {
+export function fieldImageData(T: Field, lo: number, hi: number): ImageData {
   const ny = T.length, nx = T[0]?.length ?? 0
   const img = new ImageData(nx, ny)
   const span = hi - lo || 1
@@ -16,7 +17,9 @@ export function fieldImageData(T: number[][], lo: number, hi: number): ImageData
     const row = T[j]
     const py = ny - 1 - j
     for (let i = 0; i < nx; i++) {
-      const f = Math.min(1, Math.max(0, (row[i] - lo) / span))
+      const v = row[i]
+      if (v === null) continue // cut out: transparent
+      const f = Math.min(1, Math.max(0, (v - lo) / span))
       const c = lut[Math.round(f * 255)]
       const o = 4 * (py * nx + i)
       img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255
@@ -26,8 +29,8 @@ export function fieldImageData(T: number[][], lo: number, hi: number): ImageData
 }
 
 /** PNG data URL of the field (for SVG <image>); cached per field object and range. */
-const urlCache = new WeakMap<number[][], Map<string, string>>()
-export function fieldDataUrl(T: number[][], lo: number, hi: number): string {
+const urlCache = new WeakMap<Field, Map<string, string>>()
+export function fieldDataUrl(T: Field, lo: number, hi: number): string {
   const key = `${lo.toFixed(4)}:${hi.toFixed(4)}`
   let m = urlCache.get(T)
   if (!m) { m = new Map(); urlCache.set(T, m) }
@@ -47,13 +50,15 @@ export function fieldDataUrl(T: number[][], lo: number, hi: number): string {
  * Returns segments in fractional cell-index coordinates (x = i, y = j at cell centres).
  * Saddles are resolved with the mean of the four corners.
  */
-export function isolines(T: number[][], level: number): [number, number, number, number][] {
+export function isolines(T: Field, level: number): [number, number, number, number][] {
   const ny = T.length, nx = T[0]?.length ?? 0
   const out: [number, number, number, number][] = []
   const lerp = (a: number, b: number) => (level - a) / (b - a)
   for (let j = 0; j < ny - 1; j++) {
     for (let i = 0; i < nx - 1; i++) {
-      const a = T[j][i], b = T[j][i + 1], c = T[j + 1][i + 1], d = T[j + 1][i]
+      const a0 = T[j][i], b0 = T[j][i + 1], c0 = T[j + 1][i + 1], d0 = T[j + 1][i]
+      if (a0 === null || b0 === null || c0 === null || d0 === null) continue // square touches a cut-out
+      const a = a0, b = b0, c = c0, d = d0
       const idx = (a > level ? 1 : 0) | (b > level ? 2 : 0) | (c > level ? 4 : 0) | (d > level ? 8 : 0)
       if (idx === 0 || idx === 15) continue
       // edge points: bottom (a-b), right (b-c), top (d-c), left (a-d)
@@ -78,12 +83,15 @@ export function isolines(T: number[][], level: number): [number, number, number,
   return out
 }
 
-/** Bilinear sample at physical plate coordinates (m, relative to the plate origin), clamped to cell centres. */
-export function sampleField(T: number[][], lx: number, ly: number, x: number, y: number): number {
+/** Bilinear sample at physical plate coordinates (m, relative to the plate origin), clamped to cell centres.
+ * Near cut-outs the nearest solid cell's value is used; null when the point is in a cut-out. */
+export function sampleField(T: Field, lx: number, ly: number, x: number, y: number): number | null {
   const ny = T.length, nx = T[0].length
   const fi = Math.min(nx - 1, Math.max(0, (x / lx) * nx - 0.5))
   const fj = Math.min(ny - 1, Math.max(0, (y / ly) * ny - 0.5))
   const i0 = Math.min(nx - 2, Math.floor(fi)), j0 = Math.min(ny - 2, Math.floor(fj))
   const u = fi - i0, v = fj - j0
-  return (1 - u) * (1 - v) * T[j0][i0] + u * (1 - v) * T[j0][i0 + 1] + u * v * T[j0 + 1][i0 + 1] + (1 - u) * v * T[j0 + 1][i0]
+  const a = T[j0][i0], b = T[j0][i0 + 1], c = T[j0 + 1][i0 + 1], d = T[j0 + 1][i0]
+  if (a === null || b === null || c === null || d === null) return T[Math.round(fj)][Math.round(fi)]
+  return (1 - u) * (1 - v) * a + u * (1 - v) * b + u * v * c + (1 - u) * v * d
 }

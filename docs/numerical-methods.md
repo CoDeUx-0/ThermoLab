@@ -118,7 +118,28 @@ A held temperature (g = ∞) fixes T_f. Heat imposed on a face therefore enters 
 
 **Model choice.** Thickness/span ≤ 0.10 defaults to the plate; ≤ 0.25 offers both models; above 0.25 the block is the only model. Two-way coupling remains plate-only.
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`)
+### 2.4 Cut-outs (`engine/outline.py`, `fv2d.py`)
+
+A component can carry through-thickness cut-outs: round holes or rectangles (slots, notches, cut corners), placed in the part's local coordinates from its left/front corner. A rectangle may extend past the edge, which is how notches and cut corners are made.
+
+**Lumped model.** Cut-outs change the part's geometry, not its node count.
+
+- Top and bottom faces use the solid plan area (exact for rectangles; circles by sub-sampling, clipped to the part).
+- Side faces lose the edge length a notch removes.
+- Hole walls form a new vertical face, `cutouts`, with the vertical-plate correlation and the hole-wall perimeter × thickness.
+- Mass and capacitance use the solid volume.
+
+**2D field.** The FV grid keeps its rectangle, with an active mask.
+
+- A cell is solid when at least half of it is solid (6 × 6 sub-samples).
+- Removed cells are excluded; faces between solid and removed cells get the hole-wall convection (Robin), at the same h and temperature as the lumped `cutouts` face.
+- Convection on solid cells, the edge walls and the hole walls is rescaled so that their totals equal the lumped areas. With k → ∞ the field therefore reproduces the lumped temperature, which is tested.
+- Removed cells are NaN in the solver and `null` in the API; the map and canvas show them as openings.
+- A part that cut-outs split into separate pieces is rejected, since the lumped model has one node per part.
+
+**Not supported:** the 3D block model (cut-out parts offer the plate model only), cut-outs that do not go through the part, and arbitrary polygons. A Gmsh / scikit-fem path stays the route for curved outlines that the staircase mask does not resolve.
+
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -147,6 +168,12 @@ A held temperature (g = ∞) fixes T_f. Heat imposed on a face therefore enters 
 | Layered die, 20k vs 60k cells | Grid independence | Die max within 0.05 K |
 | Copper layer under a 10 % heat patch | Must lower the peak vs no layer | Yes, by more than 0.5 K |
 | Cell-budget presets | Distinct grids within each budget | 60–100 % of the budget, strictly increasing |
+| Masked plate vs truncated plate | Hole-wall heat = the truncated plate's edge heat | Exact to 1e-9 |
+| Uniform plate with holes | No gradient when nothing drives one | Uniform to 1e-9 |
+| Plate with a hole, heated footprint | **scikit-fem** Q1 on the same mesh with the hole elements removed | Mean error < 1e-3 and max < 1e-2 of the span; max error halves with refinement (1.20 → 0.64 → 0.40 K, limited by the hole corners) |
+| Cut-out geometry | Exact area, wall lengths and hole perimeter | Area within 1e-4, walls within 1e-3 |
+| Sub-model with cut-outs, k → ∞ | Lumped temperature | Mean within 0.02 K, span < 0.01 K |
+| Split part; invalid or > 95 % removing cut-outs | Must be rejected | Solver error / `invalid_cutout` validation issue |
 
 ## 4. Integration study: FEA and CFD engines
 
@@ -175,6 +202,6 @@ ThermoLab should not rebuild general 3D FEM or CFD solvers. The table below show
 
 1. ~~Two-way coupling~~: done (§2.2).
 1. ~~3D blocks for thick parts~~: done (§2.3).
-2. **Non-rectangular plates and cut-outs** using scikit-fem on a Gmsh mesh.
+2. ~~Non-rectangular plates and cut-outs~~: done on a masked FV grid (§2.4). Curved outlines beyond the staircase mask would still need a Gmsh mesh.
 3. **Transient fields.** Backward Euler on the same FV operator, driven by the stored transient run.
 4. **Several plates coupled at once** (e.g. a board and the sink base together).
