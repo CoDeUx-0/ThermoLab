@@ -50,10 +50,12 @@ export const api = {
   airflow: (p: Project) => req<AirflowAnalysis>('POST', '/api/airflow', p),
   spatialTargets: (id: string) => req<SpatialTarget[]>('GET', `/api/projects/${id}/spatial/targets`),
   createSpatial: (id: string, body: SpatialRequest) => req<Run<SpatialResult>>('POST', `/api/projects/${id}/spatial`, body),
-  reportUrl: (id: string, runId: string, transientId?: string, spatialId?: string) => {
+  /** spatialId: a steady field solved from runId; transientSpatialId: a transient field solved from transientId. */
+  reportUrl: (id: string, runId: string, transientId?: string, spatialId?: string, transientSpatialId?: string) => {
     const q = new URLSearchParams()
     if (transientId) q.set('transient', transientId)
     if (spatialId) q.set('spatial', spatialId)
+    if (transientId && transientSpatialId) q.set('transient_spatial', transientSpatialId)
     const s = q.toString()
     return `/api/projects/${id}/runs/${runId}/report${s ? `?${s}` : ''}`
   },

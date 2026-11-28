@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -216,3 +217,75 @@ def test_transient_spatial_run_requires_current_transient_run(client):
     client.put(f"/api/projects/{pid}", json=doc)
     stale = client.post(f"/api/projects/{pid}/spatial", json=body)
     assert stale.status_code == 409 and "out of date" in stale.json()["detail"]
+
+
+def _short_transient_field(client, template="demo_advanced", edit=None):
+    p = client.post("/api/projects", json={"template": template}).json()
+    pid = p["id"]
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["transient"].update(duration_s=120.0, time_step_s=4.0)
+    if edit:
+        edit(doc)
+    assert client.put(f"/api/projects/{pid}", json=doc).status_code == 200
+    steady = client.post(f"/api/projects/{pid}/runs", json={"type": "steady"}).json()
+    tr = client.post(f"/api/projects/{pid}/runs", json={"type": "transient"}).json()
+    res = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "cells_long": 30,
+                                                            "analysis": "transient"})
+    assert res.status_code == 201, res.text
+    return pid, steady, tr, res.json()
+
+
+def test_report_includes_transient_field(client):
+    pid, steady, tr, field = _short_transient_field(client)
+    url = f"/api/projects/{pid}/runs/{steady['id']}/report"
+    rep = client.get(url, params={"transient": tr["id"], "transient_spatial": field["id"]})
+    assert rep.status_code == 200, rep.text
+    html = rep.text
+    assert "Transient temperature field" in html and "Transient response" in html
+    assert "Shared colour scale" in html and "Estimated time-step error" in html and "Peak max (°C)" in html
+    assert html.count("<figure>") == 3 and not re.search(r"nan|inf", html, re.I)
+    assert "role='img'" in html and "Plate max" in html and "Lumped node" in html
+    # without the parameter the section is absent; a transient field passed as `spatial` is ignored (not this base)
+    assert "Transient temperature field" not in client.get(url, params={"transient": tr["id"]}).text
+    assert "Transient temperature field" not in client.get(url, params={"spatial": field["id"]}).text
+    # missing / mismatched / wrong-kind runs
+    miss = client.get(url, params={"transient_spatial": field["id"]})
+    assert miss.status_code == 400 and "'transient'" in miss.json()["detail"]
+    tr2 = client.post(f"/api/projects/{pid}/runs", json={"type": "transient"}).json()
+    bad = client.get(url, params={"transient": tr2["id"], "transient_spatial": field["id"]})
+    assert bad.status_code == 400 and tr["id"] in bad.json()["detail"]
+    assert client.get(url, params={"transient": steady["id"], "transient_spatial": field["id"]}).status_code == 400
+    steady_field = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "cells_long": 30}).json()
+    assert client.get(url, params={"transient": tr["id"], "transient_spatial": steady_field["id"]}).status_code == 400
+    # the steady `spatial` behaviour is unchanged alongside
+    both = client.get(url, params={"spatial": steady_field["id"], "transient": tr["id"], "transient_spatial": field["id"]})
+    assert "9d. Spatial temperature field" in both.text and "9e. Transient temperature field" in both.text
+
+
+def test_report_transient_field_with_cutouts(client):
+    def holes(doc):
+        pcb = next(c for c in doc["components"] if c["id"] == "pcb")
+        pcb["cutouts"] = [{"shape": "rect", "center_x_m": pcb["size_m"]["x"] / 2, "center_y_m": pcb["size_m"]["y"] / 2,
+                           "width_m": pcb["size_m"]["x"] / 4, "height_m": pcb["size_m"]["y"] / 4}]
+    pid, steady, tr, field = _short_transient_field(client, edit=holes)
+    assert field["result"]["removed_cells"] > 0
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report",
+                     params={"transient": tr["id"], "transient_spatial": field["id"]})
+    assert rep.status_code == 200 and "Transient temperature field" in rep.text and "Cut-out cells removed" in rep.text
+
+
+def test_frame_grid_decodes_encoded_frames():
+    import base64
+    import struct
+
+    from thermolab.report import _frame_grid
+    nx, ny, lo, sc = 3, 2, 300.0, 0.01
+    q = [0, 100, 65535, 2000, 65534, 7]
+    frame = {"time_s": 4.0, "lo_k": lo, "scale_k": sc, "q": base64.b64encode(struct.pack(f"<{nx * ny}H", *q)).decode()}
+    res = {"cells": [nx, ny], "frames_encoding": "u16-base64", "frames": [frame]}
+    G = _frame_grid(res, 0)
+    assert len(G) == ny and all(len(r) == nx for r in G)
+    assert G[0][0] == pytest.approx(300.0) and G[0][1] == pytest.approx(301.0) and G[0][2] is None
+    assert G[1][0] == pytest.approx(320.0) and G[1][1] == pytest.approx(300 + 655.34) and G[1][2] == pytest.approx(300.07)
+    plain = {"cells": [2, 1], "frames": [{"time_s": 0.0, "temperature_k": [[301.0, None]]}]}
+    assert _frame_grid(plain, 0) == [[301.0, None]]

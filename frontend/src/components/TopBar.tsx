@@ -92,8 +92,14 @@ export function TopBar() {
         <Button variant="ghost" icon={<Icon.Export size={13} />} onClick={() => download(`${base}.results.json`, { steady, transient, spatial })} disabled={!steady} title="Download the latest results (JSON)" aria-label="Export results JSON"><span className="hidden 2xl:inline">Results</span></Button>
         <Button variant="ghost" icon={<Icon.Report size={13} />} disabled={!reportOk}
           title={reportOk ? 'Open the engineering report (print to PDF)' : 'Run a successful steady analysis first'}
-          aria-label="Open engineering report" onClick={() => window.open(api.reportUrl(p.id, steady!.id, transient?.result.status === 'converged' ? transient.id : undefined,
-            spatial?.result.status === 'converged' && spatial.base_run_id === steady!.id ? spatial.id : undefined), '_blank')}><span className="hidden 2xl:inline">Report</span></Button>
+          aria-label="Open engineering report" onClick={() => {
+            const tid = transient?.result.status === 'converged' ? transient.id : undefined
+            const field = spatial?.result.status === 'converged' ? spatial : null
+            const transientField = !!tid && field?.result.analysis === 'transient' && field.base_run_id === tid
+            window.open(api.reportUrl(p.id, steady!.id, tid,
+              field && field.result.analysis !== 'transient' && field.base_run_id === steady!.id ? field.id : undefined,
+              transientField ? field!.id : undefined), '_blank')
+          }}><span className="hidden 2xl:inline">Report</span></Button>
         <span className="h-4 w-px bg-line" />
         <Button icon={<Icon.Wave size={12} />} loading={running === 'transient'} disabled={!!running} onClick={() => run('transient')} title="Run transient analysis" aria-label="Run transient analysis"><span className="hidden 2xl:inline">Transient</span></Button>
         <Button variant="primary" icon={<Icon.Play size={12} />} loading={running === 'steady'} disabled={!!running} onClick={() => run('steady')} title="Run steady state (Ctrl Enter)">Run steady</Button>

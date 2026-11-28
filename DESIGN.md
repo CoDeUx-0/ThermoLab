@@ -135,3 +135,4 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — A transient field is never shown on the canvas. Rationale: the canvas shows one state of the design; a frame from a time series there would read as the steady result.
 - 2026-11-28 — Removed cells are shown as hatched openings, never coloured. Rationale: a hole has no temperature; colouring it with the scale's low end would read as a cold spot.
 - 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.
+- 2026-11-28 — Report transient field maps (early, peak, final) share one colour range, stated above the maps. Rationale: the maps are read side by side to see the plate heat up; separate ranges would make an early map look as hot as the final one.
