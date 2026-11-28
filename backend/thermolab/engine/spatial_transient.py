@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 
 import numpy as np
 
 from ..model import Project
 from . import fv2d, outline
 from .enclosure import ValidationFailed, build
-from .errors import ModelError, SolverError
+from .errors import Cancelled, ModelError, SolverError
 from .solver import TransientSettings, solve_transient
 from .spatial import C0, EDGE_NAME, SpatialError, _coarse, _component_problem, _grid, spatial_targets
 
@@ -41,7 +42,12 @@ MAX_FRAMES = 41
 
 
 def transient_spatial_analysis(project: Project, target: str, cells_long: int = 60,
-                               k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS) -> dict:
+                               k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS, *,
+                               progress: Callable[[float, str], None] | None = None,
+                               should_cancel: Callable[[], bool] | None = None) -> dict:
+    """`progress(fraction, phase)` is called after every lumped step with the simulated-time fraction (0..1);
+    `should_cancel()` is polled at the same point and, when it returns True, the solve stops by raising
+    errors.Cancelled (nothing is returned or stored)."""
     t_start = time.perf_counter()
     if k_inplane_w_mk is not None and not k_inplane_w_mk > 0:
         raise SpatialError("in-plane conductivity must be positive")
@@ -92,6 +98,10 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
     meta: dict = {}
 
     def on_step(t: float, h: float, T: dict, G: list) -> None:
+        if should_cancel is not None and should_cancel():
+            raise Cancelled()
+        if progress is not None:
+            progress(min(1.0, t / tc.duration_s), "Stepping the lumped model and the field")
         step = round(t / tc.time_step_s) if h > 0 else 0
         last = h > 0 and t >= tc.duration_s - 1e-12
         if h > 0 and step % m and not last:

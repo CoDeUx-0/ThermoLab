@@ -22,10 +22,12 @@ from ..engine.spatial_transient import transient_spatial_analysis
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
 from ..report import render_report
+from .jobs import JobRegistry
 from .storage import JsonFileStore
 
 DATA_DIR = Path(os.environ.get("THERMOLAB_DATA", Path(__file__).resolve().parents[2] / "data"))
 store = JsonFileStore(DATA_DIR)
+jobs = JobRegistry(workers=2)
 
 app = FastAPI(title="ThermoLab API", version=ENGINE_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -290,9 +292,10 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
     return run
 
 
-async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
-    """Transient 2D field of a board or plate, co-stepped with the lumped transient. The latest transient run must
-    be converged and current: the field is presented alongside it and must describe the same design."""
+def _transient_base(pid: str, p, body: SpatialRequest) -> tuple[dict, str]:
+    """Checks shared by the synchronous and the job endpoints (409 / 422 before any solving): the latest
+    transient run must be converged and current, and the request must describe a one-way 2D plate field of a
+    board or plate."""
     base = next((r for r in store.list_runs(pid) if r["type"] == "transient"), None)
     if base is None or base["result"]["status"] != "converged":
         raise HTTPException(409, "Run a converged transient analysis first; the transient field follows it step by "
@@ -303,11 +306,15 @@ async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
                                  "transient analysis first.")
     if body.coupling == "two_way" or body.model == "block" or body.layers or body.heat_area_fraction < 1:
         raise HTTPException(422, "transient fields use the one-way 2D plate model only")
-    try:
-        result = await run_in_threadpool(transient_spatial_analysis, p, body.target, body.cells_long,
-                                         body.k_inplane_w_mk, body.field_steps)
-    except SpatialError as exc:
-        raise HTTPException(422, str(exc)) from exc
+    tg = next((t for t in spatial_targets(p) if t["ref"] == body.target), None)  # the engine re-checks these
+    if tg is None:
+        raise HTTPException(422, f"unknown spatial target '{body.target}'")
+    if not body.target.startswith("component:") or "plate" not in tg["models"]:
+        raise HTTPException(422, f"{tg['name']}: transient fields are available for boards and plates (2D model) only")
+    return base, h
+
+
+def _store_transient_spatial(pid: str, p, body: SpatialRequest, base: dict, h: str, result: dict) -> dict:
     result["base_run_id"] = base["id"]
     result["input_hash"] = h
     result["coupling"] = {"mode": "one_way"}
@@ -323,6 +330,57 @@ async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
     }
     store.save_run(pid, run)
     return run
+
+
+async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
+    """Transient 2D field of a board or plate, co-stepped with the lumped transient. The latest transient run must
+    be converged and current: the field is presented alongside it and must describe the same design."""
+    base, h = _transient_base(pid, p, body)
+    try:
+        result = await run_in_threadpool(transient_spatial_analysis, p, body.target, body.cells_long,
+                                         body.k_inplane_w_mk, body.field_steps)
+    except SpatialError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _store_transient_spatial(pid, p, body, base, h, result)
+
+
+@app.post("/api/projects/{pid}/spatial/jobs", status_code=202)
+def start_spatial_job(pid: str, body: SpatialRequest):
+    """Background transient field (5-20 s typical): validates like POST /spatial (404 / 409 / 422 now), then
+    solves in a worker. Poll GET .../jobs/{job_id}; DELETE cancels. Steady fields solve in well under a second
+    and stay on the synchronous endpoint."""
+    p = _get(pid)
+    if body.analysis != "transient":
+        raise HTTPException(422, "background jobs are for transient fields; steady fields use POST /spatial")
+    base, h = _transient_base(pid, p, body)
+
+    def work(progress, should_cancel):
+        return transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk, body.field_steps,
+                                          progress=progress, should_cancel=should_cancel)
+
+    job = jobs.submit(pid, work, lambda result: _store_transient_spatial(pid, p, body, base, h, result))
+    return {"job_id": job.id, "status": job.status}
+
+
+def _job(pid: str, job_id: str):
+    _get(pid)
+    job = jobs.get(pid, job_id)
+    if job is None:
+        raise HTTPException(404, f"Job '{job_id}' not found (jobs are kept in memory for an hour)")
+    return job
+
+
+@app.get("/api/projects/{pid}/spatial/jobs/{job_id}")
+def get_spatial_job(pid: str, job_id: str):
+    return _job(pid, job_id).view()
+
+
+@app.delete("/api/projects/{pid}/spatial/jobs/{job_id}")
+def cancel_spatial_job(pid: str, job_id: str):
+    """Requests cancellation. The solver stops at its next time step and nothing is stored; poll until the
+    status is 'cancelled'. A job that already finished is returned unchanged."""
+    _job(pid, job_id)
+    return jobs.cancel(pid, job_id).view()
 
 
 @app.post("/api/airflow")

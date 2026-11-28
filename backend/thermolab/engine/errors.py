@@ -22,6 +22,10 @@ class SolverError(Exception):
         self.message = message
 
 
+class Cancelled(Exception):
+    """A long solve was stopped on request (its `should_cancel` hook returned True). Nothing is stored."""
+
+
 @dataclass
 class Issue:
     severity: str  # error | warning | info

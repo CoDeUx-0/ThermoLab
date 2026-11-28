@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
 import { fieldDataUrl, isolines } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
-import { C0, U, degC, fmt, fmtSig } from '../lib/units'
-import { useStale, useWS } from '../store/workspace'
+import { C0, U, degC, fmt, fmtDuration, fmtSig } from '../lib/units'
+import { useStale, useWS, type SpatialJobState } from '../store/workspace'
 import { transientFootprints, transientStats, type CouplingMode, type HeatInput, type LayerSpec, type SpatialModel, type SpatialResult, type SpatialSlice, type SpatialTarget } from '../types/results'
 import { ChartFrame, LineChart, useWidth } from './charts'
 import { Button, Icon, IconButton, NumberField, Segmented, Select, Spinner, StatusChip, TextField, Toggle } from './ui'
@@ -67,6 +67,9 @@ export function SpatialPanel() {
   const runSpatial = useWS((s) => s.runSpatial)
   const busy = useWS((s) => s.spatialRunning)
   const error = useWS((s) => s.spatialError)
+  const job = useWS((s) => s.spatialJob)
+  const notice = useWS((s) => s.spatialNotice)
+  const cancelSpatial = useWS((s) => s.cancelSpatial)
   const serverHash = useWS((s) => s.serverHash)
   const runSteady = useWS((s) => s.run)
   const runningSteady = useWS((s) => s.running)
@@ -246,7 +249,9 @@ export function SpatialPanel() {
           </div>
         )}
         {error && <p className="rounded-xs border border-danger/40 px-2.5 py-1.5 text-xs text-danger" role="alert">{error}</p>}
-        {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? 'Solving the field at every time step…' : 'Solving the field…'}</div>}
+        {notice && !busy && <p className="text-xs text-fg-muted" role="status">{notice}</p>}
+        {job && <SolveProgress job={job} onCancel={cancelSpatial} />}
+        {busy && !job && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? 'Preparing the transient field…' : 'Solving the field…'}</div>}
         {!f && !busy && !error && !blockReason && (
           <p className="text-xs text-fg-muted">{isT
             ? 'Solves the 2D field of the board over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.'
@@ -286,6 +291,34 @@ export function SpatialPanel() {
         )}
       </div>
     </ChartFrame>
+  )
+}
+
+/** Live state of a background transient-field solve: bar, percentage of simulated time, elapsed and an estimate of
+ * the time left (linear in simulated time: every lumped step costs about the same), and Cancel. */
+function SolveProgress({ job, onCancel }: { job: SpatialJobState; onCancel: () => void }) {
+  const pct = Math.min(100, Math.floor(job.progress * 100))
+  const left = job.progress >= 0.05 && job.elapsedS >= 1 && !job.cancelling ? job.elapsedS * (1 - job.progress) / job.progress : null
+  const label = job.cancelling ? 'Cancelling: stopping at the next time step…'
+    : job.status === 'queued' ? 'Waiting for a free solver…' : `${job.phase}…`
+  return (
+    <div className="rounded-xs border border-line bg-panel-2 px-2.5 py-2">
+      <div className="flex items-center gap-2 text-xs">
+        <span className="min-w-0 flex-1 truncate text-fg" aria-live="polite">{label}</span>
+        <span className="tabular-nums text-fg-muted" aria-hidden>{pct}%</span>
+        <Button size="sm" variant="ghost" icon={<Icon.Close size={11} />} aria-disabled={job.cancelling || undefined}
+          className={job.cancelling ? 'opacity-40' : ''} title="Stop the solve; nothing is stored"
+          onClick={() => { if (!job.cancelling) onCancel() }}>{job.cancelling ? 'Cancelling' : 'Cancel'}</Button>
+      </div>
+      <div role="progressbar" aria-label="Transient field solve, share of simulated time" aria-valuemin={0} aria-valuemax={100}
+        aria-valuenow={pct} aria-valuetext={`${pct}% of simulated time`} className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-raised">
+        <div className={`h-full rounded-full transition-[width] duration-300 ${job.cancelling ? 'bg-fg-subtle' : 'bg-accent'}`} style={{ width: `${pct}%` }} />
+      </div>
+      <div className="mt-1 flex justify-between gap-2 text-[11px] tabular-nums text-fg-subtle">
+        <span>Elapsed {fmtDuration(job.elapsedS)}</span>
+        <span>{job.cancelling ? 'Nothing will be stored' : left === null ? (job.status === 'queued' ? '' : 'Estimating time left…') : `About ${fmtDuration(Math.max(1, left))} left`}</span>
+      </div>
+    </div>
   )
 }
 

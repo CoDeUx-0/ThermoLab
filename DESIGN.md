@@ -91,7 +91,16 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
 - **Transient field** (boards and plates):
   - **Analysis**: a Steady / Transient segmented control, shown only for parts the plate model applies to. In transient mode the Model control is replaced by **Time steps (max)** (150 · 300 · 600), the grid presets are 40 / 60 / 100 cells, coupling reads "One-way only" (tooltip: two-way applies to steady fields), and the button reads **Solve over time**.
   - **Blocked**: no current, converged transient run gives a `warn` notice with a **Run transient** button; Solve is disabled with the reason.
-  - **Solving**: spinner with "Solving the field at every time step…".
+  - **Solving** (background job): a progress card replaces the spinner. When a previous field is shown dimmed, the card sits above it.
+    - Row: phase text (`fg`, in an `aria-live="polite"` span, so phase changes are announced, not every percent) · percentage (`fg-muted`, tabular) · ghost **Cancel** button.
+    - Bar: `role="progressbar"` with `aria-valuenow` 0–100 and `aria-valuetext` "NN % of simulated time"; `raised` track, `accent` fill.
+    - Footer (`fg-subtle`, 11 px, tabular): "Elapsed 6 s" and "About 9 s left". The estimate is linear in simulated time and appears only after 5 % and 1 s ("Estimating time left…" before).
+    - Queued: "Waiting for a free solver…", no estimate.
+    - Cancelling: text "Cancelling: stopping at the next time step…", bar turns `fg-subtle`, footer "Nothing will be stored". The button reads "Cancelling" with `aria-disabled` (it stays focusable, so focus is not lost).
+    - Cancelled: a `role="status"` line "Solve cancelled. Nothing was stored."; the previous field, if any, is shown again undimmed.
+    - Failed: the job's message in the `danger` alert. Validation errors (409 / 422) arrive before a job starts and use the same alert.
+    - Leaving the project stops polling and cancels the job.
+  - Steady fields stay synchronous (button spinner, dimmed previous field): they take about 0.1–3 s, under the point where a progress bar helps.
   - **Player**: Play/Pause button (label changes; no `aria-pressed`), a range slider with `aria-valuetext` ("t = 11.4 min, plate max 114.6 °C"), a readout of the time and plate max, and a ghost **Peak** button (disabled at the peak). Playback stops at the last frame; Play from the end restarts.
   - **Map**: one colour range for all frames (the run's min–max), so frames compare. The hot-spot ring follows the hottest cell of the frame shown.
   - **Chart**: plate max (`danger`), plate mean (`accent`) and the lumped node (`fg-muted`, dashed) vs time, with an `accent` cursor at the frame shown. Clicking the chart seeks the map. The time unit follows the run length: s up to 10 min, min up to 2 h, then h.
@@ -135,3 +144,4 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — A transient field is never shown on the canvas. Rationale: the canvas shows one state of the design; a frame from a time series there would read as the steady result.
 - 2026-11-28 — Removed cells are shown as hatched openings, never coloured. Rationale: a hole has no temperature; colouring it with the scale's low end would read as a cold spot.
 - 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.
+- 2026-11-28 — Transient fields solve as background jobs with progress, a time-left estimate and Cancel; steady fields stay synchronous. Rationale: transient fields take 5–20 s, long enough that people need to see progress and be able to stop; steady fields finish in about 0.1–3 s, and a job round-trip would add latency without information. Progress is the lumped model's share of simulated time, the one measure that is exact. Cancelling stores nothing, and leaving the project cancels.

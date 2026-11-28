@@ -216,3 +216,57 @@ def test_transient_spatial_run_requires_current_transient_run(client):
     client.put(f"/api/projects/{pid}", json=doc)
     stale = client.post(f"/api/projects/{pid}/spatial", json=body)
     assert stale.status_code == 409 and "out of date" in stale.json()["detail"]
+
+
+def _poll_job(client, pid, jid, timeout_s=120.0):
+    import time
+    deadline = time.monotonic() + timeout_s
+    while True:
+        j = client.get(f"/api/projects/{pid}/spatial/jobs/{jid}").json()
+        if j["status"] in ("done", "failed", "cancelled") or time.monotonic() > deadline:
+            return j
+        time.sleep(0.05)
+
+
+def _transient_project(client, duration_s, step_s):
+    pid = client.post("/api/projects", json={"template": "demo_advanced"}).json()["id"]
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["transient"].update(duration_s=duration_s, time_step_s=step_s)
+    client.put(f"/api/projects/{pid}", json=doc)
+    return pid
+
+
+def test_transient_spatial_job_lifecycle(client):
+    pid = _transient_project(client, 120.0, 4.0)
+    body = {"target": "component:pcb", "cells_long": 30, "analysis": "transient"}
+    start = client.post(f"/api/projects/{pid}/spatial/jobs", json=body)
+    assert start.status_code == 409  # no transient run: reported immediately, no job created
+    tr = client.post(f"/api/projects/{pid}/runs", json={"type": "transient"}).json()
+    assert client.post(f"/api/projects/{pid}/spatial/jobs", json={**body, "target": "component:q1"}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial/jobs", json={**body, "coupling": "two_way"}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial/jobs", json={**body, "analysis": "steady"}).status_code == 422
+    start = client.post(f"/api/projects/{pid}/spatial/jobs", json=body)
+    assert start.status_code == 202
+    jid = start.json()["job_id"]
+    j = _poll_job(client, pid, jid)
+    assert j["status"] == "done" and j["progress"] == 1.0 and j["error"] is None and j["elapsed_s"] > 0
+    run = j["run"]
+    assert run["type"] == "spatial" and run["base_run_id"] == tr["id"] and run["result"]["analysis"] == "transient"
+    assert len(run["result"]["times_s"]) == 31
+    stored = [r for r in client.get(f"/api/projects/{pid}/runs").json() if r["type"] == "spatial"]
+    assert [r["id"] for r in stored] == [run["id"]]
+    assert client.get(f"/api/projects/{pid}/spatial/jobs/job_missing").status_code == 404
+    other = client.post("/api/projects", json={"template": "demo"}).json()["id"]
+    assert client.get(f"/api/projects/{other}/spatial/jobs/{jid}").status_code == 404  # jobs belong to a project
+    assert client.delete(f"/api/projects/{pid}/spatial/jobs/{jid}").json()["status"] == "done"  # finished: unchanged
+
+
+def test_transient_spatial_job_cancel_stores_nothing(client):
+    pid = _transient_project(client, 3600.0, 1.0)
+    client.post(f"/api/projects/{pid}/runs", json={"type": "transient"})
+    jid = client.post(f"/api/projects/{pid}/spatial/jobs",
+                      json={"target": "component:pcb", "cells_long": 30, "analysis": "transient"}).json()["job_id"]
+    assert client.delete(f"/api/projects/{pid}/spatial/jobs/{jid}").json()["cancel_requested"] is True
+    j = _poll_job(client, pid, jid, timeout_s=30.0)
+    assert j["status"] == "cancelled" and j["run"] is None
+    assert not [r for r in client.get(f"/api/projects/{pid}/runs").json() if r["type"] == "spatial"]

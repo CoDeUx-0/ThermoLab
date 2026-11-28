@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import { api, ApiError } from '../api/client'
+import { api, ApiError, type SpatialJob } from '../api/client'
 import type { Material, Project } from '../types/project'
 import type { Run, RunSummary, SpatialRequest, SpatialResult, SteadyResult, TransientResult } from '../types/results'
 
@@ -38,6 +38,10 @@ interface WorkspaceState {
   spatial: Run<SpatialResult> | null
   spatialRunning: boolean
   spatialError: string | null
+  /** transient fields solve as a background job: its live progress (null when no job is running) */
+  spatialJob: SpatialJobState | null
+  /** one-line outcome that is not an error (e.g. a cancelled solve) */
+  spatialNotice: string | null
   /** show the spatial field on the canvas plate it belongs to (results mode, top view) */
   fieldOverlay: boolean
   compareId: string | null
@@ -58,11 +62,31 @@ interface WorkspaceState {
   setMode: (m: Mode) => void
   run: (type: 'steady' | 'transient') => Promise<void>
   runSpatial: (req: SpatialRequest) => Promise<void>
+  cancelSpatial: () => Promise<void>
   setFieldOverlay: (v: boolean) => void
   loadRun: (id: string) => Promise<void>
   setCompare: (id: string | null) => Promise<void>
   setShowResults: (v: boolean) => void
   setCanvasView: (v: CanvasView) => void
+}
+
+export interface SpatialJobState {
+  projectId: string
+  jobId: string
+  status: SpatialJob['status']
+  progress: number
+  phase: string
+  elapsedS: number
+  cancelling: boolean
+}
+
+const POLL_MS = 400
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/** Leaving a project (open another, close) stops polling and cancels its running field job: nobody is watching
+ * it, and it would hold a solver worker. Nothing is stored for a cancelled job. */
+function abandonJob(job: Pick<SpatialJobState, 'projectId' | 'jobId'> | null) {
+  if (job) api.cancelSpatialJob(job.projectId, job.jobId).catch(() => { /* best effort */ })
 }
 
 const clone = <T,>(v: T): T => structuredClone(v)
@@ -86,6 +110,8 @@ export const useWS = create<WorkspaceState>((set, get) => ({
   spatial: null,
   spatialRunning: false,
   spatialError: null,
+  spatialJob: null,
+  spatialNotice: null,
   fieldOverlay: true,
   compareId: null,
   compareRun: null,
@@ -95,7 +121,9 @@ export const useWS = create<WorkspaceState>((set, get) => ({
   canvasView: 'top',
 
   open: async (id) => {
+    abandonJob(get().spatialJob)
     set({ project: null, loadError: null, past: [], future: [], runs: [], steady: null, transient: null, spatial: null, spatialError: null,
+      spatialJob: null, spatialRunning: false, spatialNotice: null,
       compareId: null, compareRun: null, selection: { type: 'none' }, revision: 0, savedRevision: 0,
       saveState: 'saved', runError: null, serverHash: null })
     try {
@@ -118,7 +146,10 @@ export const useWS = create<WorkspaceState>((set, get) => ({
     }
   },
 
-  close: () => set({ project: null }),
+  close: () => {
+    abandonJob(get().spatialJob)
+    set({ project: null, spatialJob: null, spatialRunning: false })
+  },
 
   update: (mutate, opts = {}) => {
     const { project, past, revision } = get()
@@ -200,17 +231,66 @@ export const useWS = create<WorkspaceState>((set, get) => ({
   runSpatial: async (req) => {
     const { project } = get()
     if (!project || get().spatialRunning) return
-    set({ spatialRunning: true, spatialError: null })
+    const pid = project.id
+    set({ spatialRunning: true, spatialError: null, spatialNotice: null })
+    let jobId: string | null = null
+    const mine = () => get().project?.id === pid && (jobId === null || get().spatialJob?.jobId === jobId)
     try {
       await get().save()
       if (get().saveState === 'error') throw new Error(get().saveError ?? 'Save failed')
-      const run = await api.createSpatial(project.id, req)
-      const runs = await api.listRuns(project.id)
-      set({ spatial: run, runs })
+      if (req.analysis !== 'transient') { // steady fields take well under a second: synchronous
+        const run = await api.createSpatial(pid, req)
+        const runs = await api.listRuns(pid)
+        if (mine()) set({ spatial: run, runs })
+        return
+      }
+      const started = await api.startSpatialJob(pid, req) // 404 / 409 / 422 arrive here, before any solving
+      jobId = started.job_id
+      if (get().project?.id !== pid) { abandonJob({ projectId: pid, jobId }); return }
+      set({ spatialJob: { projectId: pid, jobId, status: started.status, progress: 0, phase: 'Queued', elapsedS: 0, cancelling: false } })
+      let failures = 0
+      for (;;) {
+        await sleep(POLL_MS)
+        if (!mine()) return // project switched: abandonJob already cancelled it
+        let job
+        try {
+          job = await api.getSpatialJob(pid, jobId)
+          failures = 0
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 404)
+            throw new Error('The server no longer has this solve (it may have restarted). Solve again.')
+          if (++failures >= 5) throw e
+          continue
+        }
+        if (!mine()) return
+        if (job.status === 'done' && job.run) {
+          const runs = await api.listRuns(pid)
+          if (mine()) set({ spatial: job.run, runs })
+          return
+        }
+        if (job.status === 'failed') throw new Error(job.error ?? 'The field solve failed.')
+        if (job.status === 'cancelled') { set({ spatialNotice: 'Solve cancelled. Nothing was stored.' }); return }
+        const prev = get().spatialJob
+        set({ spatialJob: { projectId: pid, jobId, status: job.status, progress: job.progress, phase: job.phase,
+          elapsedS: job.elapsed_s, cancelling: job.cancel_requested || !!prev?.cancelling } })
+      }
     } catch (e) {
-      set({ spatialError: e instanceof Error ? e.message : String(e) })
+      if (mine()) set({ spatialError: e instanceof Error ? e.message : String(e) })
     } finally {
-      set({ spatialRunning: false })
+      if (mine()) set({ spatialRunning: false, spatialJob: null })
+    }
+  },
+
+  cancelSpatial: async () => {
+    const job = get().spatialJob
+    if (!job || job.cancelling) return
+    set({ spatialJob: { ...job, cancelling: true, phase: 'Cancelling' } })
+    try {
+      await api.cancelSpatialJob(job.projectId, job.jobId) // the poll loop sees 'cancelled' and finishes
+    } catch (e) {
+      const cur = get().spatialJob
+      if (cur?.jobId === job.jobId) set({ spatialJob: { ...cur, cancelling: false },
+        spatialError: `Could not cancel: ${e instanceof Error ? e.message : String(e)}` })
     }
   },
   setFieldOverlay: (fieldOverlay) => set({ fieldOverlay }),
