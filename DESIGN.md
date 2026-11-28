@@ -58,6 +58,22 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
 - **Fan curve editor**: point table (flow unit switch CFM / m³/h) + live operating-point chart (`XYChart`): fan curve `accent`, system curve `warn`, operating point `fg` dot with a drop line, stall region (< 25 % free-air flow) as a `warn` 8 % band. States: computing (spinner in the section header), invalid curve (inline `danger` list), no flow path (`danger` message from the engine), disabled fan (dashed curve).
 - **Resistance chain** bar (contact · interface · base · spreading · convection) uses `fg-subtle`, `info`, `ok`, `warn`, `accent`; values are listed beside the bar, so colour is never the only carrier.
 
+## Spatial field (Phase 5)
+- **Field map**:
+  - Heat map in the thermal scale over the field's **own** min–max range, so detail is visible. A vertical legend sits beside the map.
+  - Isotherms are `bg` at 55 % opacity at nice-tick intervals; their spacing is stated under the map.
+  - Footprints: dashed `fg` with a `bg` halo, label in `fg` with a halo.
+  - Hot spot: ring in `fg` with a `bg` halo.
+- **Probe**: hover, or focus the map and use the arrow keys (Shift moves ×5, Home jumps to the hot spot, Esc clears). The readout is in an `aria-live` line, so no information depends on hover alone.
+- **Canvas overlay**: only for a current field. It replaces the uniform colour of that one plate in the top view. The shared legend range is extended to include the field, and the legend note names the plate that shows a solved field. Every other part keeps its lumped colour (spec §7.3).
+- **States**:
+  - No steady run, or steady results out of date: Solve is disabled, with an inline `warn` notice and a Run steady button.
+  - Solving: button spinner; the previous field is dimmed with `aria-busy`.
+  - Error: `danger` alert.
+  - Stale field: `warn` line, and the field is hidden on the canvas.
+  - No eligible part: explanatory text.
+- **Grid badge**: `ok` when the estimated error is ≤ 0.5 K, otherwise `warn`.
+
 ## Layout
 Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 220 px (resizable, collapsible). Canvas fills the rest.
 
@@ -73,3 +89,5 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — New charts and canvas overlays reference colour tokens through CSS variables (`var(--color-*)`) instead of hex literals. Older chart code still has hex literals and should be migrated.
 - 2026-11-28 — The fan curve chart is computed live from the unsaved document (`POST /api/airflow`, debounced 250 ms), so editing a curve or a vent gives immediate feedback without running the thermal solve.
 - 2026-11-28 — Toggle knob positioned with `left-0` (it drifted past the track because the button centres its content).
+- 2026-11-28 — Field map uses its own colour range, while the canvas overlay uses the shared range. Rationale: the map is for reading gradients; the canvas is for comparing parts.
+- 2026-11-28 — A spatial field is shown only when it was solved from the steady run on screen and the inputs are unchanged (spec §7.3). Fields are never interpolated from lumped nodes.

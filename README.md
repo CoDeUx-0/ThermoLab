@@ -80,13 +80,22 @@ Lumped thermal-resistance network, SI units internally.
 
 Every run stores the full input snapshot, an input hash, solver settings, all assumptions and all warnings. Each heat path in the Calculations panel shows its formula, correlation, Ra/Re, inputs and reference; out-of-range correlations are flagged, not hidden.
 
-**Not modelled (stated in every result):** internal radiation, heat-sink pressure drop and flow bypass, wind effects on vents, heat-pipe temperature/orientation dependence, spatial temperature fields, contact conduction without a defined connection. Non-vertical natural-convection sink configurations are evaluated with the vertical-channel correlation and flagged as outside its validated range.
+**Not modelled (stated in every result):** internal radiation, heat-sink pressure drop and flow bypass, wind effects on vents, heat-pipe temperature/orientation dependence, spatial temperature fields in the lumped network (see the 2D sub-model below), contact conduction without a defined connection. Non-vertical natural-convection sink configurations are evaluated with the vertical-channel correlation and flagged as outside its validated range.
 
 `POST /api/airflow` returns the fan operating point and curves for an unsaved document without a thermal solve (used by the live fan-curve chart).
 
+## Spatial field (Phase 5)
+
+The **Spatial field** card in Analyze solves 2D in-plane conduction across one plate-like part: a board, a plate, or a heat-sink base. It uses a cell-centred finite-volume solver, and its boundary conditions come from the current steady run (sub-model).
+
+- **Outputs:** hot spots, per-footprint temperatures, and the spreading resistance the lumped network omits. Each solve also reports a Richardson grid-error estimate and its energy balance.
+- **Canvas:** the field also colours its plate on the 2D canvas.
+- **API:** `POST /api/projects/{id}/spatial` returns 409 when the steady run is missing or out of date.
+- **More:** methods, validation (including an independent scikit-fem FEM cross-check) and the FEniCSx / Elmer / OpenFOAM integration study are in [docs/numerical-methods.md](docs/numerical-methods.md).
+
 ## Validation
 
-65 automated tests, including: Fourier/Newton/Stefan–Boltzmann/capacitance/ventilation primitives; air properties vs. Incropera Table A.4; series, parallel, multi-source and bridge networks vs. hand-assembled solutions; radiation-only nonlinear node vs. closed form; transient RC vs. the exact discrete backward-Euler solution and the analytical exponential; discrete energy conservation; ventilation-only enclosure vs. Q/(ρ·cp·V̇) exactly; junction = case + P·R_jc; transient converging to steady state; input-validation failures; storage surviving removal of the data folder at runtime. Phase 4: Bar-Cohen–Rohsenow fully developed and isolated-plate asymptotes; optimum fin spacing; Teertstra fully developed and developing limits; fin and overall surface efficiency; spreading resistance → 0 for a full-area source and → the half-space isoflux-disk value 8/(3π²ka) within 5 %; fan operating point vs. the analytic solution for linear curves (single, parallel, density-scaled); vents-only enclosure energy balance against the stack formula; heat-sink network vs. a hand calculation; heat-pipe Q_max warning; schema v1 → v2 upgrade; cooling demo end-to-end through the API.
+85 automated tests, including: Fourier/Newton/Stefan–Boltzmann/capacitance/ventilation primitives; air properties vs. Incropera Table A.4; series, parallel, multi-source and bridge networks vs. hand-assembled solutions; radiation-only nonlinear node vs. closed form; transient RC vs. the exact discrete backward-Euler solution and the analytical exponential; discrete energy conservation; ventilation-only enclosure vs. Q/(ρ·cp·V̇) exactly; junction = case + P·R_jc; transient converging to steady state; input-validation failures; storage surviving removal of the data folder at runtime. Phase 4: Bar-Cohen–Rohsenow fully developed and isolated-plate asymptotes; optimum fin spacing; Teertstra fully developed and developing limits; fin and overall surface efficiency; spreading resistance → 0 for a full-area source and → the half-space isoflux-disk value 8/(3π²ka) within 5 %; fan operating point vs. the analytic solution for linear curves (single, parallel, density-scaled); vents-only enclosure energy balance against the stack formula; heat-sink network vs. a hand calculation; heat-pipe Q_max warning; schema v1 → v2 upgrade; cooling demo end-to-end through the API. Phase 5: FV fin vs. the analytical cosh solution (second order, base heat within 0.1 %); manufactured 2D solution (second order); k(T) vs. Kirchhoff transform; FV vs. scikit-fem FEM (within 1e-3 of span); sub-model isothermal limit reproduces every lumped temperature; heat-sink base spreading vs. Lee et al. within 25 %; spatial API 409 on stale/missing steady runs.
 
 ## Status vs. roadmap
 
@@ -96,7 +105,8 @@ Every run stores the full input snapshot, an input hash, solver settings, all as
 | 2 Dynamic | ✅ transient solver, power/fan schedules, T-vs-t charts, run history · ⏳ ambient-change schedules |
 | 3 Visualisation | ✅ component- and wall-level thermal colouring in 2D and 3D (cutaway / x-ray / solid), charts, run comparison |
 | 4 Advanced cooling | ✅ plate-fin heat sinks (component or wall), fin-channel correlations, spreading resistance, fan curves + flow-path operating point, vents, stack ventilation, heat pipes |
-| 5–6 | ⏳ spatial solvers, optimisation, assistant |
+| 5 Numerical methods | ✅ 2D finite-volume plate solver, steady sub-model driven by the lumped run, field map + canvas overlay, FEM cross-check (scikit-fem), FEA/CFD integration study |
+| 6 | ⏳ optimisation, assistant |
 
 Engine 0.2.0 changed two Phase-1 results slightly: Churchill–Chu now uses the laminar form (Incropera Eq. 9.27) for Ra ≤ 10⁹, and the internal velocity uses the free (unobstructed) cross-section. Earlier runs show as out of date until re-run.
 

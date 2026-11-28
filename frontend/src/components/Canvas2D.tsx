@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useStale, useWS } from '../store/workspace'
+import { useCurrentField, useStale, useWS } from '../store/workspace'
 import type { Component, FaceName, Project } from '../types/project'
 import type { ComponentResult } from '../types/results'
 import { thermalColor, thermalInk, niceTicks, thermalRange } from '../lib/thermal'
+import { fieldDataUrl, sampleField } from '../lib/field'
 import { C0, fmt } from '../lib/units'
 import { Icon, IconButton, Segmented } from './ui'
 import { FACE_NORMAL, sinkBounds, sinkParts, ventBox, type Box } from '../lib/cooling'
@@ -81,7 +82,16 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
     results?.components.forEach((c) => m.set(c.id, c))
     return m
   }, [results])
-  const tRange = useMemo(() => thermalRange(results), [results])
+  const currentField = useCurrentField()
+  const fieldOverlay = useWS((s) => s.fieldOverlay)
+  // a solved 2D field replaces the uniform colour of its plate in the top view (same colour scale)
+  const field = showResults && fieldOverlay && view === 'top' && currentField?.target.startsWith('component:') && currentField.plane_axes.join('') === 'xy'
+    ? currentField : null
+  const fieldId = field ? field.target.slice('component:'.length) : null
+  const tRange = useMemo(() => {
+    const r = thermalRange(results)
+    return r && field ? { lo: Math.min(r.lo, field.stats.min_k), hi: Math.max(r.hi, field.stats.max_k) } : r
+  }, [results, field])
 
   // ---- viewport ------------------------------------------------------------------------
   useLayoutEffect(() => {
@@ -361,7 +371,9 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
           const isSel = sel?.id === c.id
           const bad = overlapping.has(c.id)
           const exceeded = showResults && res?.status === 'exceeded'
-          const label = showResults && res
+          const label = field && fieldId === c.id
+            ? `field ${fmt(field.stats.min_k - C0, 0)}–${fmt(field.stats.max_k - C0, 0)} °C`
+            : showResults && res
             ? `${fmt(res.case_temperature_k - C0, 1)} °C`
             : c.power_w ? `${fmt(c.power_w, c.power_w < 10 ? 1 : 0)} W` : ''
           return (
@@ -374,6 +386,13 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
               <rect x={p0.x} y={p0.y} width={Math.max(w, 1)} height={Math.max(h, 1)} fill={fill}
                 stroke={bad ? '#f06464' : exceeded ? '#f06464' : isSel ? '#5b9bff' : showResults ? '#0d0f12' : KIND_STROKE[c.kind] ?? '#737b87'}
                 strokeWidth={isSel || bad || exceeded ? 1.5 : 1} strokeDasharray={exceeded ? '4 2' : undefined} />
+              {field && fieldId === c.id && tRange && (() => {
+                // field covers the plate rectangle (origin = plate corner, same cavity coordinates)
+                const a = toScreen(mm(field.origin_m[0]), mm(field.origin_m[1] + field.size_m[1]))
+                return <image href={fieldDataUrl(field.temperature_k, tRange.lo, tRange.hi)} x={a.x + 0.5} y={a.y + 0.5}
+                  width={Math.max(field.size_m[0] * 1000 * zoom - 1, 1)} height={Math.max(field.size_m[1] * 1000 * zoom - 1, 1)}
+                  preserveAspectRatio="none" pointerEvents="none" />
+              })()}
               {bad && <rect x={p0.x} y={p0.y} width={w} height={h} fill="url(#hatch-danger)" opacity={0.5} pointerEvents="none" />}
               {w > 34 && h > 14 && (
                 <text x={p0.x + 4} y={p0.y + 11} fontSize={10} fill={ink} pointerEvents="none" fontWeight={500}>
@@ -514,7 +533,8 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
 
       {/* legend */}
       {showResults && tRange && <Legend lo={tRange.lo} hi={tRange.hi} stale={stale} title="Component temperature"
-        note="Lumped body temperatures — one colour per component; no spatial field is implied." />}
+        note={field ? `Lumped body temperatures (one colour per part), except ${field.name}: solved 2D field (${field.cells[0]} × ${field.cells[1]} cells).`
+          : 'Lumped body temperatures — one colour per component; no spatial field is implied.'} />}
 
       {/* hover tooltip */}
       {hover && (() => {
@@ -526,6 +546,7 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
             <span className="text-fg font-medium">{c.name}</span>
             <span className="ml-2 text-fg-muted">{fmt(c.power_w, 2)} W · {fmt(mm(c.size_m.x), 1)}×{fmt(mm(c.size_m.y), 1)}×{fmt(mm(c.size_m.z), 1)} mm · z {fmt(mm(c.position_m.z), 1)} mm</span>
             {r && showResults && <span className="ml-2 text-fg">case {fmt(r.case_temperature_k - C0, 1)} °C{r.junction_temperature_k ? ` · junction ${fmt(r.junction_temperature_k - C0, 1)} °C` : ''}</span>}
+            {field && fieldId === c.id && cursor && <span className="ml-2 text-fg">field here {fmt(sampleField(field.temperature_k, field.size_m[0], field.size_m[1], cursor.h / 1000 - field.origin_m[0], cursor.v / 1000 - field.origin_m[1]) - C0, 1)} °C</span>}
           </div>
         )
       })()}

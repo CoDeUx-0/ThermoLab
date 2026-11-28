@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { useMaterials, useStale, useWS, newId } from '../store/workspace'
 import { FACES, type Component, type ComponentKind, type Connection, type FaceName, type Material, type Project } from '../types/project'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
@@ -301,7 +302,8 @@ function ComponentInspector({ c }: { c: Component }) {
 }
 
 function SinksOn({ c }: { c: Component }) {
-  const sinks = useWS((s) => s.project!.heat_sinks.filter((h) => h.mount === `component:${c.id}`))
+  const all = useWS((s) => s.project!.heat_sinks)
+  const sinks = useMemo(() => all.filter((h) => h.mount === `component:${c.id}`), [all, c.id])
   const select = useWS((s) => s.select)
   if (c.kind === 'pcb') return null
   return (

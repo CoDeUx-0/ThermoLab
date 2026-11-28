@@ -98,3 +98,37 @@ def test_advanced_demo_and_airflow_endpoint(client):
     p["fans"][0]["curve"] = [{"flow_m3_s": 0.0, "pressure_pa": 5.0}]
     bad = client.post("/api/airflow", json=p).json()
     assert bad["status"] == "failed" and bad["issues"][0]["code"] == "invalid_fan_curve"
+
+
+def test_spatial_run_requires_current_converged_steady_run(client):
+    p = client.post("/api/projects", json={"template": "demo_advanced"}).json()
+    pid = p["id"]
+    body = {"target": "component:pcb", "cells_long": 60}
+    assert client.post(f"/api/projects/{pid}/spatial", json=body).status_code == 409  # no steady run yet
+    targets = client.get(f"/api/projects/{pid}/spatial/targets").json()
+    assert "component:pcb" in {t["ref"] for t in targets}
+    steady = client.post(f"/api/projects/{pid}/runs", json={"type": "steady"}).json()
+    res = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert res.status_code == 201
+    run = res.json()
+    assert run["type"] == "spatial" and run["base_run_id"] == steady["id"]
+    assert run["input_hash"] == steady["input_hash"]
+    field = run["result"]
+    assert len(field["temperature_k"]) == field["cells"][1] and len(field["temperature_k"][0]) == field["cells"][0]
+    listed = client.get(f"/api/projects/{pid}/runs").json()
+    assert listed[0]["type"] == "spatial" and listed[0]["summary"]["target"] == "component:pcb"
+    # bad requests
+    assert client.post(f"/api/projects/{pid}/spatial", json={"target": "component:nope"}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "cells_long": 4}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "k_inplane_w_mk": -1}).status_code == 422
+    # report on the steady run can include the field
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": run["id"]})
+    assert rep.status_code == 200 and "Spatial temperature field" in rep.text
+    # a spatial run is not a report base
+    assert client.get(f"/api/projects/{pid}/runs/{run['id']}/report").status_code == 400
+    # edit the project -> steady run is stale -> 409
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["components"][1]["power_w"] += 1
+    client.put(f"/api/projects/{pid}", json=doc)
+    stale = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert stale.status_code == 409 and "out of date" in stale.json()["detail"]

@@ -4,7 +4,7 @@ import { fmt } from '../lib/units'
 
 export const SERIES_COLORS = ['#5b9bff', '#ef7d3c', '#45c08f', '#c98bff', '#f2c14e', '#3fc4d8', '#ff7aa8', '#a3aab6']
 
-function useWidth<T extends HTMLElement>() {
+export function useWidth<T extends HTMLElement>() {
   const ref = useRef<T>(null)
   const [w, setW] = useState(600)
   useLayoutEffect(() => {

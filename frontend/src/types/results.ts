@@ -208,22 +208,75 @@ export interface TransientResult {
   assumptions: string[]
 }
 
-export type AnyResult = SteadyResult | TransientResult
+export interface SpatialTarget { ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number }
+
+export interface SpatialFootprint {
+  name: string
+  ref: string
+  side: 'top' | 'bottom'
+  contact_area_m2: number
+  /** heat_flow: the lumped heat flow is imposed; temperature: held at the lumped temperature of that part */
+  coupling: 'heat_flow' | 'temperature'
+  heat_in_w: number
+  lumped_heat_in_w: number
+  mean_temperature_k: number
+  max_temperature_k: number
+  rise_above_plate_mean_k: number
+  spreading_resistance_k_w: number | null
+  lumped_spreading_k_w: number | null
+  rect_m: [number, number, number, number]
+}
+
+export interface SpatialResult {
+  type: 'spatial'
+  status: 'converged' | 'failed'
+  target: string
+  name: string
+  method: string
+  plane_axes: [string, string]
+  origin_m: [number, number]
+  size_m: [number, number]
+  thickness_m: number
+  cells: [number, number]
+  x_m: number[]
+  y_m: number[]
+  /** rows = y (ny), columns = x (nx), kelvin */
+  temperature_k: number[][]
+  stats: {
+    min_k: number; max_k: number; mean_k: number; hotspot_m: [number, number]
+    lumped_temperature_k: number; mean_minus_lumped_k: number
+    energy_balance_error: number; iterations: number; heat_in_w: number
+  }
+  exchanges: { name: string; heat_out_w: number }[]
+  footprints: SpatialFootprint[]
+  grid_convergence: { coarse_cells: [number, number] | null; max_difference_k: number | null; estimated_error_k: number | null }
+  assumptions: string[]
+  warnings: string[]
+  notes: string[]
+  base_run_id: string
+  input_hash: string
+}
+
+export interface SpatialRequest { target: string; cells_long: number; k_inplane_w_mk: number | null }
+
+export type AnyResult = SteadyResult | TransientResult | SpatialResult
 
 export interface Run<R extends AnyResult = AnyResult> {
   id: string
   project_id: string
-  type: 'steady' | 'transient'
+  type: 'steady' | 'transient' | 'spatial'
   created_at: string
   label: string
   input_hash: string
   engine_version: string
   result: R
+  base_run_id?: string
+  request?: SpatialRequest
 }
 
 export interface RunSummary {
   id: string
-  type: 'steady' | 'transient'
+  type: 'steady' | 'transient' | 'spatial'
   label: string
   created_at: string
   input_hash: string

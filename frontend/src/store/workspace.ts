@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 import { api, ApiError } from '../api/client'
 import type { Material, Project } from '../types/project'
-import type { Run, RunSummary, SteadyResult, TransientResult } from '../types/results'
+import type { Run, RunSummary, SpatialRequest, SpatialResult, SteadyResult, TransientResult } from '../types/results'
 
 export type Mode = 'design' | 'simulate' | 'analyze'
 export type CanvasView = 'top' | 'front' | 'side' | '3d'
@@ -35,6 +35,11 @@ interface WorkspaceState {
   runs: RunSummary[]
   steady: Run<SteadyResult> | null
   transient: Run<TransientResult> | null
+  spatial: Run<SpatialResult> | null
+  spatialRunning: boolean
+  spatialError: string | null
+  /** show the spatial field on the canvas plate it belongs to (results mode, top view) */
+  fieldOverlay: boolean
   compareId: string | null
   compareRun: Run<SteadyResult> | null
   running: null | 'steady' | 'transient'
@@ -52,6 +57,8 @@ interface WorkspaceState {
   select: (s: Selection) => void
   setMode: (m: Mode) => void
   run: (type: 'steady' | 'transient') => Promise<void>
+  runSpatial: (req: SpatialRequest) => Promise<void>
+  setFieldOverlay: (v: boolean) => void
   loadRun: (id: string) => Promise<void>
   setCompare: (id: string | null) => Promise<void>
   setShowResults: (v: boolean) => void
@@ -76,6 +83,10 @@ export const useWS = create<WorkspaceState>((set, get) => ({
   runs: [],
   steady: null,
   transient: null,
+  spatial: null,
+  spatialRunning: false,
+  spatialError: null,
+  fieldOverlay: true,
   compareId: null,
   compareRun: null,
   running: null,
@@ -84,7 +95,7 @@ export const useWS = create<WorkspaceState>((set, get) => ({
   canvasView: 'top',
 
   open: async (id) => {
-    set({ project: null, loadError: null, past: [], future: [], runs: [], steady: null, transient: null,
+    set({ project: null, loadError: null, past: [], future: [], runs: [], steady: null, transient: null, spatial: null, spatialError: null,
       compareId: null, compareRun: null, selection: { type: 'none' }, revision: 0, savedRevision: 0,
       saveState: 'saved', runError: null, serverHash: null })
     try {
@@ -95,11 +106,13 @@ export const useWS = create<WorkspaceState>((set, get) => ({
       set({ project, library, runs, serverHash: hash.input_hash })
       const lastSteady = runs.find((r) => r.type === 'steady')
       const lastTransient = runs.find((r) => r.type === 'transient')
-      const [s, t] = await Promise.all([
+      const lastSpatial = runs.find((r) => r.type === 'spatial')
+      const [s, t, f] = await Promise.all([
         lastSteady ? api.getRun(id, lastSteady.id) : null,
         lastTransient ? api.getRun(id, lastTransient.id) : null,
+        lastSpatial ? api.getRun(id, lastSpatial.id) : null,
       ])
-      set({ steady: s as Run<SteadyResult> | null, transient: t as Run<TransientResult> | null })
+      set({ steady: s as Run<SteadyResult> | null, transient: t as Run<TransientResult> | null, spatial: f as Run<SpatialResult> | null })
     } catch (e) {
       set({ loadError: e instanceof Error ? e.message : String(e) })
     }
@@ -184,11 +197,30 @@ export const useWS = create<WorkspaceState>((set, get) => ({
     }
   },
 
+  runSpatial: async (req) => {
+    const { project } = get()
+    if (!project || get().spatialRunning) return
+    set({ spatialRunning: true, spatialError: null })
+    try {
+      await get().save()
+      if (get().saveState === 'error') throw new Error(get().saveError ?? 'Save failed')
+      const run = await api.createSpatial(project.id, req)
+      const runs = await api.listRuns(project.id)
+      set({ spatial: run, runs })
+    } catch (e) {
+      set({ spatialError: e instanceof Error ? e.message : String(e) })
+    } finally {
+      set({ spatialRunning: false })
+    }
+  },
+  setFieldOverlay: (fieldOverlay) => set({ fieldOverlay }),
+
   loadRun: async (id) => {
     const { project } = get()
     if (!project) return
     const run = await api.getRun(project.id, id)
     if (run.type === 'steady') set({ steady: run as Run<SteadyResult> })
+    else if (run.type === 'spatial') set({ spatial: run as Run<SpatialResult> })
     else set({ transient: run as Run<TransientResult> })
   },
 
@@ -203,12 +235,20 @@ export const useWS = create<WorkspaceState>((set, get) => ({
 }))
 
 /** Results are stale when the saved document differs from the run's inputs, or edits are unsaved. */
-export function useStale(kind: 'steady' | 'transient' = 'steady'): boolean {
+export function useStale(kind: 'steady' | 'transient' | 'spatial' = 'steady'): boolean {
   return useWS((s) => {
-    const run = kind === 'steady' ? s.steady : s.transient
+    const run = kind === 'steady' ? s.steady : kind === 'transient' ? s.transient : s.spatial
     if (!run) return false
+    if (kind === 'spatial' && s.steady && run.base_run_id !== s.steady.id) return true
     return s.saveState !== 'saved' || s.serverHash !== run.input_hash
   })
+}
+
+/** The spatial field, when it is current and belongs to the displayed steady run (else null). */
+export function useCurrentField(): SpatialResult | null {
+  const spatial = useWS((s) => s.spatial)
+  const stale = useStale('spatial')
+  return spatial && !stale && spatial.result.status === 'converged' ? spatial.result : null
 }
 
 export function useMaterials(): Material[] {

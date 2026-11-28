@@ -1,0 +1,89 @@
+import { thermalColor } from './thermal'
+
+/** Cell-centred 2D field helpers (rows = y from min to max, columns = x). */
+
+/** RGBA image of the field, one pixel per cell, y up (row 0 at the bottom of the image). */
+export function fieldImageData(T: number[][], lo: number, hi: number): ImageData {
+  const ny = T.length, nx = T[0]?.length ?? 0
+  const img = new ImageData(nx, ny)
+  const span = hi - lo || 1
+  const lut: [number, number, number][] = []
+  for (let k = 0; k <= 255; k++) {
+    const m = thermalColor(k / 255).match(/\d+/g)!.map(Number)
+    lut.push([m[0], m[1], m[2]])
+  }
+  for (let j = 0; j < ny; j++) {
+    const row = T[j]
+    const py = ny - 1 - j
+    for (let i = 0; i < nx; i++) {
+      const f = Math.min(1, Math.max(0, (row[i] - lo) / span))
+      const c = lut[Math.round(f * 255)]
+      const o = 4 * (py * nx + i)
+      img.data[o] = c[0]; img.data[o + 1] = c[1]; img.data[o + 2] = c[2]; img.data[o + 3] = 255
+    }
+  }
+  return img
+}
+
+/** PNG data URL of the field (for SVG <image>); cached per field object and range. */
+const urlCache = new WeakMap<number[][], Map<string, string>>()
+export function fieldDataUrl(T: number[][], lo: number, hi: number): string {
+  const key = `${lo.toFixed(4)}:${hi.toFixed(4)}`
+  let m = urlCache.get(T)
+  if (!m) { m = new Map(); urlCache.set(T, m) }
+  const hit = m.get(key)
+  if (hit) return hit
+  const img = fieldImageData(T, lo, hi)
+  const c = document.createElement('canvas')
+  c.width = img.width; c.height = img.height
+  c.getContext('2d')!.putImageData(img, 0, 0)
+  const url = c.toDataURL('image/png')
+  m.set(key, url)
+  return url
+}
+
+/**
+ * Isotherm segments by marching squares on the cell-centre lattice.
+ * Returns segments in fractional cell-index coordinates (x = i, y = j at cell centres).
+ * Saddles are resolved with the mean of the four corners.
+ */
+export function isolines(T: number[][], level: number): [number, number, number, number][] {
+  const ny = T.length, nx = T[0]?.length ?? 0
+  const out: [number, number, number, number][] = []
+  const lerp = (a: number, b: number) => (level - a) / (b - a)
+  for (let j = 0; j < ny - 1; j++) {
+    for (let i = 0; i < nx - 1; i++) {
+      const a = T[j][i], b = T[j][i + 1], c = T[j + 1][i + 1], d = T[j + 1][i]
+      const idx = (a > level ? 1 : 0) | (b > level ? 2 : 0) | (c > level ? 4 : 0) | (d > level ? 8 : 0)
+      if (idx === 0 || idx === 15) continue
+      // edge points: bottom (a-b), right (b-c), top (d-c), left (a-d)
+      const B = (): [number, number] => [i + lerp(a, b), j]
+      const R = (): [number, number] => [i + 1, j + lerp(b, c)]
+      const Tp = (): [number, number] => [i + lerp(d, c), j + 1]
+      const L = (): [number, number] => [i, j + lerp(a, d)]
+      const seg = (p: [number, number], q: [number, number]) => out.push([p[0], p[1], q[0], q[1]])
+      const centreHigh = (a + b + c + d) / 4 > level
+      switch (idx) {
+        case 1: case 14: seg(L(), B()); break
+        case 2: case 13: seg(B(), R()); break
+        case 3: case 12: seg(L(), R()); break
+        case 4: case 11: seg(R(), Tp()); break
+        case 6: case 9: seg(B(), Tp()); break
+        case 7: case 8: seg(L(), Tp()); break
+        case 5: if (centreHigh) { seg(L(), Tp()); seg(B(), R()) } else { seg(L(), B()); seg(R(), Tp()) } break
+        case 10: if (centreHigh) { seg(L(), B()); seg(R(), Tp()) } else { seg(L(), Tp()); seg(B(), R()) } break
+      }
+    }
+  }
+  return out
+}
+
+/** Bilinear sample at physical plate coordinates (m, relative to the plate origin), clamped to cell centres. */
+export function sampleField(T: number[][], lx: number, ly: number, x: number, y: number): number {
+  const ny = T.length, nx = T[0].length
+  const fi = Math.min(nx - 1, Math.max(0, (x / lx) * nx - 0.5))
+  const fj = Math.min(ny - 1, Math.max(0, (y / ly) * ny - 0.5))
+  const i0 = Math.min(nx - 2, Math.floor(fi)), j0 = Math.min(ny - 2, Math.floor(fj))
+  const u = fi - i0, v = fj - j0
+  return (1 - u) * (1 - v) * T[j0][i0] + u * (1 - v) * T[j0][i0 + 1] + u * v * T[j0 + 1][i0 + 1] + (1 - u) * v * T[j0 + 1][i0]
+}

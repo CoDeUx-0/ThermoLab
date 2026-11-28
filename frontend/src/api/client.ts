@@ -1,5 +1,5 @@
 import type { Material, Project, ProjectSummary } from '../types/project'
-import type { AirflowAnalysis, Run, RunSummary } from '../types/results'
+import type { AirflowAnalysis, Run, RunSummary, SpatialRequest, SpatialResult, SpatialTarget } from '../types/results'
 
 export class ApiError extends Error {
   status: number
@@ -48,6 +48,13 @@ export const api = {
   getRun: (id: string, runId: string) => req<Run>('GET', `/api/projects/${id}/runs/${runId}`),
   createRun: (id: string, type: 'steady' | 'transient') => req<Run>('POST', `/api/projects/${id}/runs`, { type }),
   airflow: (p: Project) => req<AirflowAnalysis>('POST', '/api/airflow', p),
-  reportUrl: (id: string, runId: string, transientId?: string) =>
-    `/api/projects/${id}/runs/${runId}/report${transientId ? `?transient=${transientId}` : ''}`,
+  spatialTargets: (id: string) => req<SpatialTarget[]>('GET', `/api/projects/${id}/spatial/targets`),
+  createSpatial: (id: string, body: SpatialRequest) => req<Run<SpatialResult>>('POST', `/api/projects/${id}/spatial`, body),
+  reportUrl: (id: string, runId: string, transientId?: string, spatialId?: string) => {
+    const q = new URLSearchParams()
+    if (transientId) q.set('transient', transientId)
+    if (spatialId) q.set('spatial', spatialId)
+    const s = q.toString()
+    return `/api/projects/${id}/runs/${runId}/report${s ? `?${s}` : ''}`
+  },
 }

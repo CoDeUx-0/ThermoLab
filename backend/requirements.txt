@@ -6,3 +6,4 @@ uvicorn==0.54.0
 # tests
 pytest==9.2.0
 httpx==0.29.0
+scikit-fem==12.0.2  # independent FEM cross-check of the 2D finite-volume solver (tests only)

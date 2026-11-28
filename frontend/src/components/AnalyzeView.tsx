@@ -3,6 +3,7 @@ import { useStale, useWS } from '../store/workspace'
 import { C0, degC, fmt, fmtDuration, fmtSig } from '../lib/units'
 import { CanvasHost } from './CanvasHost'
 import { AirflowChart } from './CoolingInspectors'
+import { SpatialPanel } from './SpatialField'
 import { ChartFrame, HBarChart, LegendItem, LineChart, SERIES_COLORS } from './charts'
 import { Button, Empty, Icon, Select, StatusChip } from './ui'
 import type { Project } from '../types/project'
@@ -35,6 +36,7 @@ export function AnalyzeView() {
           <ComponentTemps r={r} />
           <HeatRemoval r={r} />
           <HeatSinks r={r} />
+          <SpatialPanel />
           <Airflow r={r} />
           <Compare />
           <TransientPanel />

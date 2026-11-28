@@ -68,6 +68,7 @@ export function TopBar() {
   const running = useWS((s) => s.running)
   const steady = useWS((s) => s.steady)
   const transient = useWS((s) => s.transient)
+  const spatial = useWS((s) => s.spatial)
   const base = p.name.replace(/[^\w-]+/g, '_')
   const reportOk = steady?.result.status === 'converged'
 
@@ -88,10 +89,11 @@ export function TopBar() {
       </div>
       <div className="ml-auto flex items-center gap-1.5">
         <Button variant="ghost" icon={<Icon.Export size={13} />} onClick={() => download(`${base}.thermolab.json`, p)} title="Download the project document (JSON)" aria-label="Export project JSON"><span className="hidden 2xl:inline">Project</span></Button>
-        <Button variant="ghost" icon={<Icon.Export size={13} />} onClick={() => download(`${base}.results.json`, { steady, transient })} disabled={!steady} title="Download the latest results (JSON)" aria-label="Export results JSON"><span className="hidden 2xl:inline">Results</span></Button>
+        <Button variant="ghost" icon={<Icon.Export size={13} />} onClick={() => download(`${base}.results.json`, { steady, transient, spatial })} disabled={!steady} title="Download the latest results (JSON)" aria-label="Export results JSON"><span className="hidden 2xl:inline">Results</span></Button>
         <Button variant="ghost" icon={<Icon.Report size={13} />} disabled={!reportOk}
           title={reportOk ? 'Open the engineering report (print to PDF)' : 'Run a successful steady analysis first'}
-          aria-label="Open engineering report" onClick={() => window.open(api.reportUrl(p.id, steady!.id, transient?.result.status === 'converged' ? transient.id : undefined), '_blank')}><span className="hidden 2xl:inline">Report</span></Button>
+          aria-label="Open engineering report" onClick={() => window.open(api.reportUrl(p.id, steady!.id, transient?.result.status === 'converged' ? transient.id : undefined,
+            spatial?.result.status === 'converged' && spatial.base_run_id === steady!.id ? spatial.id : undefined), '_blank')}><span className="hidden 2xl:inline">Report</span></Button>
         <span className="h-4 w-px bg-line" />
         <Button icon={<Icon.Wave size={12} />} loading={running === 'transient'} disabled={!!running} onClick={() => run('transient')} title="Run transient analysis" aria-label="Run transient analysis"><span className="hidden 2xl:inline">Transient</span></Button>
         <Button variant="primary" icon={<Icon.Play size={12} />} loading={running === 'steady'} disabled={!!running} onClick={() => run('steady')} title="Run steady state (Ctrl Enter)">Run steady</Button>

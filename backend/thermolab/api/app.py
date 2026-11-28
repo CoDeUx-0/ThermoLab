@@ -12,11 +12,12 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..demo import advanced_cooling_project, demo_project
 from ..engine.enclosure import validate
 from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
+from ..engine.spatial import SpatialError, spatial_analysis, spatial_targets
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
 from ..report import render_report
@@ -215,6 +216,52 @@ def get_run(pid: str, rid: str):
     return r
 
 
+class SpatialRequest(BaseModel):
+    target: str
+    cells_long: int = Field(100, ge=8, le=400)
+    k_inplane_w_mk: float | None = Field(None, gt=0)
+    label: str | None = None
+
+
+@app.get("/api/projects/{pid}/spatial/targets")
+def spatial_target_list(pid: str):
+    return spatial_targets(_get(pid))
+
+
+@app.post("/api/projects/{pid}/spatial", status_code=201)
+async def create_spatial_run(pid: str, body: SpatialRequest):
+    """2D finite-volume field of one planar part, driven by the latest steady run. The steady run must be
+    converged and current (same input hash as the saved project), otherwise 409: a field built on stale
+    boundary conditions would be presented as a result of the current design."""
+    p = _get(pid)
+    base = next((r for r in store.list_runs(pid) if r["type"] == "steady"), None)
+    if base is None or base["result"]["status"] != "converged":
+        raise HTTPException(409, "Run a converged steady-state analysis first; the spatial model takes its "
+                                 "boundary conditions from it.")
+    h = input_hash(p)
+    if base["input_hash"] != h:
+        raise HTTPException(409, "The latest steady run is out of date with the saved project. Re-run the steady "
+                                 "analysis first.")
+    try:
+        result = await run_in_threadpool(spatial_analysis, p, base["result"], body.target, body.cells_long,
+                                         body.k_inplane_w_mk)
+    except SpatialError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    result["base_run_id"] = base["id"]
+    result["input_hash"] = h
+    result["summary"] = {"target": result["target"], "name": result["name"],
+                         "max_temperature_k": result["stats"]["max_k"], "cells": result["cells"]}
+    existing = store.list_runs(pid)
+    run = {
+        "id": new_id("run"), "project_id": pid, "type": "spatial", "created_at": _now(),
+        "label": body.label or f"Field #{1 + sum(r['type'] == 'spatial' for r in existing)} · {result['name']}",
+        "input_hash": h, "engine_version": ENGINE_VERSION, "base_run_id": base["id"],
+        "request": body.model_dump(), "project_snapshot": p.model_dump(mode="json"), "result": result,
+    }
+    store.save_run(pid, run)
+    return run
+
+
 @app.post("/api/airflow")
 def airflow_document(project: Project):
     """Fan operating point and flow-path curves for an unsaved document (no thermal solve)."""
@@ -228,9 +275,15 @@ async def solve_document(project: Project):
 
 
 @app.get("/api/projects/{pid}/runs/{rid}/report", response_class=HTMLResponse)
-def report(pid: str, rid: str, transient: str | None = None):
+def report(pid: str, rid: str, transient: str | None = None, spatial: str | None = None):
     r = store.get_run(pid, rid)
     if r is None:
         raise HTTPException(404, "Run not found")
+    if r["type"] != "steady":
+        raise HTTPException(400, "Reports are generated from a steady run; pass transient and spatial runs as "
+                                 "the 'transient' and 'spatial' parameters.")
     tr = store.get_run(pid, transient) if transient else None
-    return render_report(r, tr)
+    sr = store.get_run(pid, spatial) if spatial else None
+    if sr is not None and (sr["type"] != "spatial" or sr.get("base_run_id") != r["id"]):
+        sr = None  # only include a field that was computed from this steady run
+    return render_report(r, tr, sr)

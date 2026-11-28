@@ -29,7 +29,7 @@ def _tag(kind):
             "lib": '<span class="tag lib">Library</span>'}[kind]
 
 
-def render_report(run: dict, transient: dict | None = None) -> str:
+def render_report(run: dict, transient: dict | None = None, spatial: dict | None = None) -> str:
     p = run["project_snapshot"]
     r = run["result"]
     env, enc = p["environment"], p["enclosure"]
@@ -237,6 +237,9 @@ def render_report(run: dict, transient: dict | None = None) -> str:
                    _n(s["time_to_threshold_s"], "{:.0f}")] for s in tr["series"]]))
         h("</section>")
 
+    if spatial and spatial["result"]["status"] == "converged":
+        h(_spatial_section(spatial))
+
     # 10. Observations — derived only from computed values
     h("<section><h2>10. Engineering observations " + _tag("calc") + "</h2><ul>")
     for line in observations(r):
@@ -307,6 +310,100 @@ def _svg_plot(tr: dict) -> str:
             f"<text x='{(W + pad) / 2}' y='{H - 5}' text-anchor='middle' font-size='10'>Time (s), 0 – {t[-1]:g}</text>"
             f"<text x='10' y='{H / 2}' font-size='10' transform='rotate(-90 10 {H / 2})' text-anchor='middle'>°C</text>"
             + "".join(lines) + "</svg>")
+
+
+THERMAL_STOPS = ["#2b4c9b", "#2f86c9", "#3fb8a8", "#a8d05a", "#f2c14e", "#ef7d3c", "#d9342b"]  # DESIGN.md thermal scale
+
+
+def _thermal(f: float) -> str:
+    rgb = [tuple(int(c[i:i + 2], 16) for i in (1, 3, 5)) for c in THERMAL_STOPS]
+    x = min(1.0, max(0.0, f)) * (len(rgb) - 1)
+    i = min(len(rgb) - 2, int(x))
+    t = x - i
+    return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(rgb[i], rgb[i + 1]))
+
+
+def _spatial_section(run: dict) -> str:
+    s = run["result"]
+    st, g = s["stats"], s["grid_convergence"]
+    out = [f"<section><h2>9d. Spatial temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
+           f"<p class='small'>Run {escape(run['label'])} · {escape(s['method'])} · {s['cells'][0]} × {s['cells'][1]} cells · "
+           f"boundary conditions from steady run <code>{escape(s['base_run_id'])}</code>.</p>"]
+    out.append(_svg_field(s))
+    err = g.get("estimated_error_k")
+    out.append(_table(["Quantity", "Value"], [
+        ["Minimum / mean / maximum (°C)", f"{_c(st['min_k'])} / {_c(st['mean_k'])} / {_c(st['max_k'])}"],
+        ["Lumped node temperature (°C)", _c(st["lumped_temperature_k"])],
+        ["Hot spot (mm)", f"{s['plane_axes'][0]} {st['hotspot_m'][0] * 1e3:.1f}, {s['plane_axes'][1]} {st['hotspot_m'][1] * 1e3:.1f}"],
+        ["Energy balance error", f"{st['energy_balance_error']:.1e}"],
+        ["Estimated discretisation error (K)", _n(err, "{:.3f}") + (f" (vs {g['coarse_cells'][0]} × {g['coarse_cells'][1]} cells)" if g.get("coarse_cells") else "")],
+    ]))
+    if s["footprints"]:
+        out.append("<h3>Footprints</h3>")
+        out.append(_table(["Part", "Coupling", "Heat into plate (W)", "Mean (°C)", "Max (°C)", "Rise above plate mean (K)",
+                           "Spreading R (K/W)", "Lumped spreading R (K/W)"],
+                          [[escape(f["name"]), "imposed heat flow" if f["coupling"] == "heat_flow" else "lumped temperature",
+                            _n(f["heat_in_w"], "{:.2f}"), _c(f["mean_temperature_k"]), _c(f["max_temperature_k"]),
+                            _n(f["rise_above_plate_mean_k"], "{:.2f}"), _n(f["spreading_resistance_k_w"], "{:.3f}"),
+                            _n(f.get("lumped_spreading_k_w"), "{:.3f}")] for f in s["footprints"]]))
+    for n in s["notes"] + s["warnings"]:
+        out.append(f"<p class='small'>{escape(n)}</p>")
+    out.append("<h3>Sub-model assumptions</h3><ul>" + "".join(f"<li>{escape(a)}</li>" for a in s["assumptions"]) + "</ul>")
+    out.append("</section>")
+    return "".join(out)
+
+
+def _svg_field(s: dict, max_cols: int = 80) -> str:
+    """Heat map of the cell field (block-averaged to at most max_cols columns), footprint outlines and legend."""
+    T = s["temperature_k"]
+    ny, nx = len(T), len(T[0])
+    step = max(1, -(-nx // max_cols))
+    lx, ly = s["size_m"]
+    W = 600
+    H = W * ly / lx
+    if H > 380:
+        H = 380
+        W = H * lx / ly
+    lo, hi = s["stats"]["min_k"], s["stats"]["max_k"]
+    span = max(hi - lo, 1e-9)
+    cw, ch = W / nx, H / ny
+    rects = []
+    for j in range(0, ny, step):
+        for i in range(0, nx, step):
+            blk = [T[jj][ii] for jj in range(j, min(ny, j + step)) for ii in range(i, min(nx, i + step))]
+            v = sum(blk) / len(blk)
+            w, hh = cw * min(step, nx - i), ch * min(step, ny - j)
+            # y up: row 0 at the bottom
+            rects.append(f"<rect x='{i * cw:.2f}' y='{H - j * ch - hh:.2f}' width='{w + 0.3:.2f}' height='{hh + 0.3:.2f}' "
+                         f"fill='{_thermal((v - lo) / span)}'/>")
+    ox, oy = s["origin_m"]
+    outl = []
+    for f in s["footprints"]:
+        x0, y0, x1, y1 = f["rect_m"]
+        X0, X1 = (x0 - ox) / lx * W, (x1 - ox) / lx * W
+        Y0, Y1 = H - (y1 - oy) / ly * H, H - (y0 - oy) / ly * H
+        outl.append(f"<rect x='{X0:.1f}' y='{Y0:.1f}' width='{X1 - X0:.1f}' height='{Y1 - Y0:.1f}' fill='none' "
+                    f"stroke='#16181d' stroke-width='1' stroke-dasharray='4 2'/>"
+                    f"<text x='{X0 + 3:.1f}' y='{Y0 + 11:.1f}' font-size='10' fill='#16181d' paint-order='stroke' "
+                    f"stroke='#fff' stroke-width='3'>{escape(f['name'])}</text>")
+    hx, hy = s["stats"]["hotspot_m"]
+    HX, HY = (hx - ox) / lx * W, H - (hy - oy) / ly * H
+    hot = (f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#fff' stroke-width='2'/>"
+           f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#16181d' stroke-width='1'/>")
+    lg_x = W + 24
+    stops = "".join(f"<stop offset='{k / (len(THERMAL_STOPS) - 1):.3f}' stop-color='{c}'/>" for k, c in enumerate(THERMAL_STOPS))
+    ticks = "".join(f"<text x='{lg_x + 16}' y='{H - (v + C0 - lo) / span * H + 3:.1f}' font-size='10'>{v:.1f}</text>"
+                    for v in _nice_ticks(lo - C0, hi - C0))
+    a0, a1 = s["plane_axes"]
+    return (f"<svg viewBox='-4 -4 {lg_x + 64} {H + 30}' width='{lg_x + 64:.0f}' style='max-width:100%;height:auto' role='img' "
+            f"aria-label='Temperature field of {escape(s['name'])}, {_c(lo)} to {_c(hi)} °C'>"
+            f"<defs><linearGradient id='tg' x1='0' y1='1' x2='0' y2='0'>{stops}</linearGradient></defs>"
+            + "".join(rects) + "".join(outl) + hot +
+            f"<rect x='0' y='0' width='{W:.1f}' height='{H:.1f}' fill='none' stroke='#5b616e'/>"
+            f"<rect x='{lg_x}' y='0' width='12' height='{H:.1f}' fill='url(#tg)'/>{ticks}"
+            f"<text x='{lg_x}' y='{H + 14}' font-size='10'>°C</text>"
+            f"<text x='0' y='{H + 14}' font-size='10' fill='#5b616e'>{a0} →  {lx * 1e3:.1f} mm × {a1} ↑ {ly * 1e3:.1f} mm · "
+            f"○ hot spot · dashed: footprints</text></svg>")
 
 
 def _nice_ticks(lo, hi, n=5):
