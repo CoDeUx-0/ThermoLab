@@ -76,3 +76,25 @@ def test_store_survives_data_folder_removed_at_runtime(client, tmp_path):
     pid = p.json()["id"]
     shutil.rmtree(tmp_path / "runs", ignore_errors=True)
     assert client.post(f"/api/projects/{pid}/runs", json={"type": "steady"}).json()["result"]["status"] == "converged"
+
+
+def test_advanced_demo_and_airflow_endpoint(client):
+    p = client.post("/api/projects", json={"template": "demo_advanced"}).json()
+    assert p["schema_version"] == 2 and p["illustrative"] and p["heat_sinks"] and p["vents"]
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"type": "steady"}).json()
+    res = run["result"]
+    assert res["status"] == "converged"
+    assert res["summary"]["energy_balance_error"] < 1e-6
+    assert {s["id"] for s in res["heat_sinks"]} == {"hs_cpu", "hs_wall"}
+    a = client.post("/api/airflow", json=p).json()
+    assert a["status"] == "ok"
+    fan = a["fans"][0]
+    assert 0 < fan["flow_m3_s"] < fan["free_air_flow_m3_s"]  # installed flow below free-air flow
+    assert a["operating_pressure_pa"] == pytest.approx(a["system_coefficient_pa_s2_m6"] * a["total_flow_m3_s"] ** 2)
+    assert res["airflow"]["total_flow_m3_s"] == pytest.approx(a["total_flow_m3_s"])
+    rep = client.get(f"/api/projects/{p['id']}/runs/{run['id']}/report")
+    assert rep.status_code == 200 and "Heat-sink results" in rep.text and "Airflow" in rep.text
+    # broken curve -> airflow endpoint fails cleanly
+    p["fans"][0]["curve"] = [{"flow_m3_s": 0.0, "pressure_pa": 5.0}]
+    bad = client.post("/api/airflow", json=p).json()
+    assert bad["status"] == "failed" and bad["issues"][0]["code"] == "invalid_fan_curve"

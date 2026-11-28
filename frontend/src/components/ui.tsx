@@ -155,7 +155,7 @@ export function NumberField({
       {unit.label && <span className="pr-2 text-xs text-fg-muted select-none">{unit.label}</span>}
     </div>
   )
-  if (inline) return <div>{input}{error && <p id={`${id}-err`} role="alert" className="mt-0.5 text-xs text-danger">{error}</p>}</div>
+  if (inline) return <div className="min-w-0">{input}{error && <p id={`${id}-err`} role="alert" className="mt-0.5 text-xs text-danger">{error}</p>}</div>
   return (
     <div className="min-w-0">
       {label && <label htmlFor={id} className="block mb-1 text-xs text-fg-muted">{label}</label>}
@@ -228,7 +228,7 @@ export function Toggle({ label, checked, onChange, disabled, hint }: {
         className={`mt-0.5 relative h-4 w-7 shrink-0 rounded-full border transition-colors
           ${checked ? 'bg-accent-strong border-accent-strong' : 'bg-panel-2 border-line-strong hover:border-[#454c59]'}`}
       >
-        <span className={`absolute top-[1px] h-3 w-3 rounded-full bg-white transition-transform ${checked ? 'translate-x-[13px]' : 'translate-x-[1px]'}`} />
+        <span className={`absolute left-0 top-[1px] h-3 w-3 rounded-full bg-white transition-transform ${checked ? 'translate-x-[13px]' : 'translate-x-[1px]'}`} />
       </button>
       <span>
         <span className="text-fg">{label}</span>
@@ -371,6 +371,7 @@ export const Icon = {
   Panel: (p: IP) => <S {...p}><rect x="2" y="2.5" width="12" height="11" rx="1" /><path d="M2 10h12" /></S>,
   Back: (p: IP) => <S {...p}><path d="M10 3 5 8l5 5" /></S>,
   Tag: (p: IP) => <S {...p}><path d="M2 2.5h5.5L14 9l-5 5-6.5-6.5z" /><circle cx="5.5" cy="5.5" r="1" /></S>,
+  Vent: (p: IP) => <S {...p}><rect x="2" y="3" width="12" height="10" rx="1" /><path d="M4.5 6h7M4.5 8h7M4.5 10h7" /></S>,
   Eye: (p: IP) => <S {...p}><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z" /><circle cx="8" cy="8" r="2" /></S>,
 }
 

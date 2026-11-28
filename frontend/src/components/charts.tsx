@@ -217,3 +217,72 @@ export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, heigh
     </div>
   )
 }
+
+// ---------------------------------------------------------------------------------------
+// XY chart: independent x per series (fan / system curves), point markers, shaded x band
+// Colours are design tokens (CSS variables) so the chart follows the theme.
+// ---------------------------------------------------------------------------------------
+export interface XYSeries { label: string; points: [number, number][]; color: string; dashed?: boolean }
+export interface XYMarker { x: number; y: number; label: string; color: string }
+
+export function XYChart({ series, markers = [], band, xLabel, yLabel, xUnit, yUnit, height = 220, xFormat = (v) => fmt(v, 1), yFormat = (v) => fmt(v, 0), ariaLabel }: {
+  series: XYSeries[]; markers?: XYMarker[]; band?: { x0: number; x1: number; label: string }
+  xLabel: string; yLabel: string; xUnit: string; yUnit: string; height?: number
+  xFormat?: (v: number) => string; yFormat?: (v: number) => string; ariaLabel: string
+}) {
+  const [ref, W] = useWidth<HTMLDivElement>()
+  const L = 44, R = 12, T = 10, B = 34
+  const xs = series.flatMap((s) => s.points.map((p) => p[0])).concat(markers.map((m) => m.x)).filter(Number.isFinite)
+  const ys = series.flatMap((s) => s.points.map((p) => p[1])).concat(markers.map((m) => m.y)).filter(Number.isFinite)
+  const x0 = 0, x1 = Math.max(...xs, 1e-9)
+  const y0 = 0, y1 = Math.max(...ys, 1e-9) * 1.08
+  const sx = (v: number) => L + ((v - x0) / (x1 - x0 || 1)) * (W - L - R)
+  const sy = (v: number) => T + (1 - (Math.min(v, y1) - y0) / (y1 - y0 || 1)) * (height - T - B)
+  const xt = niceTicks(x0, x1, Math.max(3, Math.floor((W - L - R) / 70)))
+  const yt = niceTicks(y0, y1, 4)
+  const muted = 'var(--color-fg-muted)'
+  return (
+    <div ref={ref}>
+      <svg width={W} height={height} role="img" aria-label={ariaLabel}>
+        {band && band.x1 > band.x0 && (
+          <g>
+            <rect x={sx(band.x0)} y={T} width={Math.max(0, sx(Math.min(band.x1, x1)) - sx(band.x0))} height={height - T - B}
+              style={{ fill: 'var(--color-warn)', fillOpacity: 0.08 }} />
+            <text x={sx(band.x0) + 4} y={T + 11} fontSize={10} style={{ fill: 'var(--color-warn)' }}>{band.label}</text>
+          </g>
+        )}
+        {yt.map((t) => (
+          <g key={t}>
+            <line x1={L} x2={W - R} y1={sy(t)} y2={sy(t)} style={{ stroke: 'var(--color-line)' }} />
+            <text x={L - 6} y={sy(t)} textAnchor="end" dominantBaseline="middle" fontSize={10} style={{ fill: muted }}>{yFormat(t)}</text>
+          </g>
+        ))}
+        {xt.map((t) => <text key={t} x={sx(t)} y={height - B + 14} textAnchor="middle" fontSize={10} style={{ fill: muted }}>{xFormat(t)}</text>)}
+        <line x1={L} x2={W - R} y1={height - B} y2={height - B} style={{ stroke: 'var(--color-line-strong)' }} />
+        <line x1={L} x2={L} y1={T} y2={height - B} style={{ stroke: 'var(--color-line-strong)' }} />
+        <text x={(L + W - R) / 2} y={height - 4} textAnchor="middle" fontSize={11} style={{ fill: muted }}>{xLabel} ({xUnit})</text>
+        <text x={11} y={(T + height - B) / 2} textAnchor="middle" fontSize={11} style={{ fill: muted }} transform={`rotate(-90 11 ${(T + height - B) / 2})`}>{yLabel} ({yUnit})</text>
+        {series.map((s) => (
+          <polyline key={s.label} fill="none" strokeWidth={1.75} strokeDasharray={s.dashed ? '4 3' : undefined} style={{ stroke: s.color }}
+            points={s.points.filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[1] <= y1).map((p) => `${sx(p[0]).toFixed(1)},${sy(p[1]).toFixed(1)}`).join(' ')} />
+        ))}
+        {markers.map((m) => (
+          <g key={m.label}>
+            <line x1={sx(m.x)} x2={sx(m.x)} y1={sy(m.y)} y2={height - B} strokeDasharray="2 3" style={{ stroke: m.color }} />
+            <circle cx={sx(m.x)} cy={sy(m.y)} r={4} style={{ fill: m.color, stroke: 'var(--color-bg)' }} strokeWidth={1.5} />
+            <text x={Math.min(sx(m.x) + 7, W - R - 4)} y={sy(m.y) - 7} fontSize={10} textAnchor={sx(m.x) > W - 120 ? 'end' : 'start'}
+              style={{ fill: 'var(--color-fg)', paintOrder: 'stroke', stroke: 'var(--color-panel)', strokeWidth: 3, strokeLinejoin: 'round' }}>{m.label}</text>
+          </g>
+        ))}
+      </svg>
+      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-muted">
+        {series.map((s) => (
+          <span key={s.label} className="flex items-center gap-1.5">
+            <svg width="14" height="4" aria-hidden><line x1="0" y1="2" x2="14" y2="2" strokeWidth="2" strokeDasharray={s.dashed ? '3 2' : undefined} style={{ stroke: s.color }} /></svg>
+            {s.label}
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}

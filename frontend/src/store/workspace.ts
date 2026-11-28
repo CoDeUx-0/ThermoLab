@@ -12,6 +12,8 @@ export type Selection =
   | { type: 'component'; id: string }
   | { type: 'connection'; id: string }
   | { type: 'fan'; id: string }
+  | { type: 'vent'; id: string }
+  | { type: 'heatsink'; id: string }
   | { type: 'material'; id: string }
 
 export type SaveState = 'saved' | 'dirty' | 'saving' | 'error'

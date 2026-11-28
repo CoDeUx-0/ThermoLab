@@ -3,6 +3,7 @@ import { useWS } from '../store/workspace'
 import { TopBar } from '../components/TopBar'
 import { Sidebar } from '../components/Sidebar'
 import { Inspector, deleteComponent, duplicateComponent } from '../components/Inspector'
+import { deleteHeatSink } from '../components/CoolingInspectors'
 import { CanvasHost } from '../components/CanvasHost'
 import { BottomPanel } from '../components/BottomPanel'
 import { SimulateView } from '../components/SimulateView'
@@ -81,6 +82,13 @@ export function Workspace({ id, initialMode }: { id: string; initialMode?: 'desi
         const cid = s.selection.id
         if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteComponent(cid); s.select({ type: 'none' }); return }
         if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateComponent(cid) }
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && (s.selection.type === 'heatsink' || s.selection.type === 'vent')) {
+        e.preventDefault()
+        const { type, id } = s.selection
+        if (type === 'heatsink') deleteHeatSink(id)
+        else s.update((d) => { d.vents = d.vents.filter((v) => v.id !== id) })
+        s.select({ type: 'none' })
       }
     }
     window.addEventListener('keydown', onKey)

@@ -13,12 +13,15 @@ import { token } from '../lib/tokens'
 import { C0, CFM_M3S, fmt } from '../lib/units'
 import { Button, Empty, Icon, IconButton, Segmented } from './ui'
 import { KIND_FILL, KIND_STROKE, Legend, ViewSwitch } from './Canvas2D'
+import { sinkBounds, sinkParts, ventBox, ventEffectiveArea, type Box } from '../lib/cooling'
 
 type Ax = 'x' | 'y' | 'z'
 type WallMode = 'cutaway' | 'xray' | 'solid'
 type Pick =
   | { type: 'component'; id: string }
   | { type: 'fan'; id: string }
+  | { type: 'heatsink'; id: string }
+  | { type: 'vent'; id: string }
   | { type: 'connection'; id: string }
   | { type: 'wall'; face: FaceName }
 
@@ -337,7 +340,7 @@ export default function Viewport3D({ resultsMode = false }: { resultsMode?: bool
     const g = e.content
     const accent = token('accent'), danger = token('danger'), bg = token('bg')
     const frac = (T: number) => (tRange ? (T - tRange.lo) / (tRange.hi - tRange.lo) : 0)
-    const selKey = selection.type === 'component' || selection.type === 'fan' || selection.type === 'connection' ? `${selection.type}:${selection.id}` : ''
+    const selKey = 'id' in selection && selection.type !== 'material' ? `${selection.type}:${selection.id}` : ''
     const interiorHidden = wallMode === 'solid' // opaque shell: nothing inside is drawn as an overlay
 
     // floor grid (10 mm) and origin triad
@@ -459,6 +462,84 @@ export default function Viewport3D({ resultsMode = false }: { resultsMode?: bool
       }
     }
 
+    // heat sinks: base plate + fins (component sinks inside, wall sinks outside the shell)
+    const boxOf = (b: Box) => [new THREE.Vector3(mm(b.lo.x), mm(b.lo.y), mm(b.lo.z)), new THREE.Vector3(mm(b.hi.x), mm(b.hi.y), mm(b.hi.z))] as const
+    for (const hs of project.heat_sinks) {
+      const parts = sinkParts(hs, project)
+      if (!parts) continue
+      const internal = hs.mount.startsWith('component:')
+      if (internal && interiorHidden) continue
+      const key = `heatsink:${hs.id}`
+      const isSel = selKey === key
+      const r = results?.heat_sinks?.find((x) => x.id === hs.id)
+      const color = showResults && r ? thermalColor(frac(r.base_temperature_k)) : '#59616e'
+      const mat = new THREE.MeshLambertMaterial({ color, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 })
+      const edgeBase = isSel ? accent : showResults ? bg : '#8a939e'
+      const group = new THREE.Group()
+      let firstEdge: THREE.LineBasicMaterial | null = null
+      for (const b of [parts.base, ...parts.fins]) {
+        const [lo, hi] = boxOf(b)
+        const mesh = boxMesh(lo, hi, mat)
+        mesh.userData = { pick: { type: 'heatsink', id: hs.id } satisfies Pick }
+        e.pickables.push(mesh)
+        const { line, mat: em } = edgesOf(mesh, edgeBase, { opacity: 0.9 })
+        if (firstEdge) { line.material.dispose(); line.material = firstEdge } else firstEdge = em
+        if (isSel) { line.renderOrder = 5 }
+        group.add(mesh, line)
+      }
+      if (firstEdge) e.edges.set(key, { mat: firstEdge, base: edgeBase })
+      g.add(group)
+      if ((labelsOn && !internal) || isSel) {
+        const bb = sinkBounds(hs, project)!
+        const lb = label(`<span class="font-medium text-fg">${esc(hs.name)}</span>${showResults && r ? `<span class="ml-1.5 text-fg-muted">${fmt(r.base_temperature_k - C0, 1)} °C</span>` : ''}`,
+          `pointer-events-none whitespace-nowrap rounded-xs border ${isSel ? 'border-accent' : 'border-line'} bg-panel/90 px-1.5 py-px text-[11px] leading-4 tabular-nums`, isSel ? 1e6 : 40)
+        lb.position.set(mm(bb.lo.x), mm(bb.lo.y), mm(bb.hi.z))
+        g.add(lb)
+      }
+    }
+
+    // vent openings: a grille slab slightly proud of both wall surfaces
+    for (const v of project.vents) {
+      const b = ventBox(v, project)
+      const [lo, hi] = boxOf(b)
+      const ax = FACE_AXIS[v.face]
+      lo[ax] -= 0.25; hi[ax] += 0.25
+      const key = `vent:${v.id}`
+      const isSel = selKey === key
+      const mat = new THREE.MeshBasicMaterial({ color: token('bg'), polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })
+      const mesh = boxMesh(lo, hi, mat)
+      mesh.userData = { pick: { type: 'vent', id: v.id } satisfies Pick }
+      const col = isSel ? accent : token('info')
+      const { line, mat: em } = edgesOf(mesh, col, { depthTest: interiorHidden })
+      line.renderOrder = 4
+      e.edges.set(key, { mat: em, base: col })
+      e.pickables.push(mesh)
+      g.add(mesh, line)
+      // grille bars along the opening width
+      const [u, w] = (['x', 'y', 'z'] as Ax[]).filter((k) => k !== ax)
+      const wide = hi[u] - lo[u] >= hi[w] - lo[w] ? u : w
+      const across = wide === u ? w : u
+      const n = Math.max(2, Math.min(8, Math.round((hi[across] - lo[across]) / 2.5)))
+      const pts: THREE.Vector3[] = []
+      for (let i = 1; i < n; i++) {
+        const a = new THREE.Vector3().copy(lo), c = new THREE.Vector3().copy(hi)
+        const pos = lo[across] + ((hi[across] - lo[across]) * i) / n
+        for (const side of [lo[ax], hi[ax]]) {
+          a[across] = pos; c[across] = pos; a[ax] = side; c[ax] = side
+          a[wide] = lo[wide]; c[wide] = hi[wide]
+          pts.push(a.clone(), c.clone())
+        }
+      }
+      const bars = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.6 }))
+      bars.raycast = () => {}
+      g.add(bars)
+      if (isSel || (labelsOn && !interiorHidden)) {
+        const lb = label(`<span class="text-info">${esc(v.name)}</span>`, `pointer-events-none whitespace-nowrap rounded-xs border ${isSel ? 'border-accent' : 'border-line'} bg-panel/90 px-1.5 py-px text-[11px] leading-4`, isSel ? 1e6 : 30)
+        lb.position.set((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, hi.z)
+        g.add(lb)
+      }
+    }
+
     // thermal connections (overlay: visible through parts, hidden behind opaque walls)
     if (showLinks && !interiorHidden) {
       for (const cn of project.connections) {
@@ -491,14 +572,14 @@ export default function Viewport3D({ resultsMode = false }: { resultsMode?: bool
       }
     }
     e.dirty = true
-  }, [ready, project, cav, t, ext.x, ext.y, selection, showResults, tRange, resById, nodeT, overlapping, wallMode, labelsOn, showLinks])
+  }, [ready, project, cav, t, ext.x, ext.y, selection, showResults, results, tRange, resById, nodeT, overlapping, wallMode, labelsOn, showLinks])
 
   // hover highlight (edge colour only; selection/status colours keep priority)
   useEffect(() => {
     const e = eng.current
     if (!e) return
     const hk = pickKey(hover)
-    const selKey = selection.type === 'component' || selection.type === 'fan' || selection.type === 'connection' ? `${selection.type}:${selection.id}` : ''
+    const selKey = 'id' in selection && selection.type !== 'material' ? `${selection.type}:${selection.id}` : ''
     e.edges.forEach((v, k) => v.mat.color.set(k === hk && k !== selKey ? '#c4d3ea' : v.base))
     e.dirty = true
   }, [hover, selection, ready, project, showResults, wallMode, labelsOn, showLinks])
@@ -697,6 +778,18 @@ export default function Viewport3D({ resultsMode = false }: { resultsMode?: bool
       return <><span className="font-medium text-fg">{hover.face[0].toUpperCase() + hover.face.slice(1)} wall</span><span className={`ml-2 ${fb.type === 'ambient' ? 'text-fg-muted' : 'text-warn'}`}>{bc}</span>
         {showResults && tin !== undefined && tout !== undefined && <span className="ml-2 text-fg">inner {fmt(tin - C0, 1)} °C · outer {fmt(tout - C0, 1)} °C</span>}</>
     }
+    if (hover.type === 'heatsink') {
+      const h = project.heat_sinks.find((x) => x.id === hover.id)
+      if (!h) return null
+      const r = results?.heat_sinks?.find((x) => x.id === h.id)
+      return <><span className="font-medium text-fg">{h.name}</span><span className="ml-2 text-fg-muted">{h.fin_count} fins × {fmt(mm(h.fin_height_m), 0)} mm · {h.mount.startsWith('wall:') ? `${h.mount.slice(5)} wall` : 'on component'}</span>
+        {r && showResults && <span className="ml-2 text-fg">base {fmt(r.base_temperature_k - C0, 1)} °C · {fmt(r.heat_w, 2)} W</span>}</>
+    }
+    if (hover.type === 'vent') {
+      const v = project.vents.find((x) => x.id === hover.id)
+      if (!v) return null
+      return <><span className="font-medium text-fg">{v.name}</span><span className="ml-2 text-fg-muted">{v.face} face · {fmt(mm(v.width_m), 0)}×{fmt(mm(v.height_m), 0)} mm · Cd·φ·A {fmt(ventEffectiveArea(v) * 1e6, 0)} mm²</span></>
+    }
     if (hover.type === 'fan') {
       const f = project.fans.find((x) => x.id === hover.id)
       if (!f) return null
@@ -767,6 +860,11 @@ function endpoint3(ref: string, other: string, project: Project, cav: Record<Ax,
       return new THREE.Vector3(mm(c.position_m.x + c.size_m.x / 2), mm(c.position_m.y + c.size_m.y / 2), mm(c.position_m.z + c.size_m.z / 2))
     }
     if (r === 'air') return new THREE.Vector3(cav.x * 0.5, cav.y * 0.5, cav.z * 0.85)
+    if (r.startsWith('heatsink:')) {
+      const h = project.heat_sinks.find((x) => `heatsink:${x.id}` === r)
+      const b = h ? sinkBounds(h, project) : null
+      return b ? new THREE.Vector3(mm(b.lo.x + b.hi.x) / 2, mm(b.lo.y + b.hi.y) / 2, mm(b.lo.z + b.hi.z) / 2) : null
+    }
     return null
   }
   if (ref.startsWith('wall:')) {

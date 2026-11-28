@@ -13,12 +13,13 @@ import time
 from collections import defaultdict
 
 from ..model import Project
-from . import air
-from .enclosure import BuiltModel, ValidationFailed, build
+from . import air, airflow as af
+from .enclosure import (BuiltModel, ValidationFailed, build, cavity_size, stack_groups, validate,
+                        vent_effective_area)
 from .errors import Issue, ModelError, SolverError
 from .solver import SolverSettings, TransientSettings, solve_steady, solve_transient
 
-ENGINE_VERSION = "0.1.0"
+ENGINE_VERSION = "0.2.0"
 APPROACH_MARGIN_K = 5.0  # a component within this margin of its limit is flagged "approaching"
 BIOT_LIMIT = 0.1
 ENERGY_TOLERANCE = 1e-6  # relative
@@ -134,6 +135,25 @@ def run_steady(project: Project) -> dict:
             "exposed_area_m2": node.meta["exposed_area_m2"],
         })
 
+    # Heat pipes: transport limit
+    for e in edges_out:
+        if e["meta"].get("heat_pipe") and e["meta"].get("max_heat_w") is not None:
+            q = abs(e["heat_flow_w"])
+            if q > e["meta"]["max_heat_w"]:
+                issues.append(Issue("warning", "heat_pipe_capacity",
+                                    f"{e['label']}: carries {q:.2f} W, above its transport limit Q_max = "
+                                    f"{e['meta']['max_heat_w']:.2f} W. A real heat pipe would dry out and its "
+                                    "resistance rise sharply; this path's result is not valid.", refs=[e["id"]]))
+
+    sinks = _heat_sink_results(project, edges_out, T)
+    airflow_out = _airflow_results(project, built, edges_out)
+    for a in airflow_out.get("fans", []):
+        if a.get("stalled"):
+            issues.append(Issue("warning", "fan_stall_region",
+                                f"{a['name']}: operating at {a['flow_m3_s'] / a['free_air_flow_m3_s'] * 100:.0f} % of "
+                                "its free-air flow, in the region where many axial fans stall; check the datasheet "
+                                "curve and the flow path.", refs=[a["id"]]))
+
     # Heat removal breakdown (flows into boundaries)
     removal = []
     for e in edges_out:
@@ -146,6 +166,12 @@ def run_steady(project: Project) -> dict:
             continue
         mech = {"convection": "External convection", "radiation": "Radiation", "advection": "Ventilation",
                 "conduction": "Conduction to fixed-temperature face"}.get(e["kind"], e["kind"])
+        if e["id"] == "stack":
+            if e["conductance_w_k"] == 0.0:
+                continue  # inactive while fans move air
+            mech = "Natural ventilation"
+        elif e["meta"].get("heat_sink_id"):
+            mech = "Heat sink (external)" if e["kind"] == "convection" else mech
         removal.append({"edge_id": e["id"], "label": e["label"], "mechanism": mech, "face": e["meta"].get("face"),
                         "heat_w": q})
 
@@ -185,6 +211,8 @@ def run_steady(project: Project) -> dict:
         "nodes": nodes_out,
         "edges": edges_out,
         "heat_removal": removal,
+        "heat_sinks": sinks,
+        "airflow": airflow_out,
         "geometry": built.geometry,
         "materials_used": _materials_used(project, built),
         "issues": [i.as_dict() for i in _dedupe(issues)],
@@ -273,6 +301,8 @@ def _crossing_time(times, values, threshold):
 
 def _materials_used(project: Project, built: BuiltModel) -> list[dict]:
     ids = {project.enclosure.material_id} | {c.material_id for c in project.components}
+    ids |= {h.material_id for h in project.heat_sinks}
+    ids |= {h.interface.material_id for h in project.heat_sinks if h.interface.material_id}
     for cn in project.connections:
         if cn.model.type == "layers":
             ids |= {l.material_id for l in cn.model.layers}
@@ -297,3 +327,109 @@ def _clean(obj):
     if isinstance(obj, (list, tuple)):
         return [_clean(v) for v in obj]
     return obj
+
+
+def _heat_sink_results(project: Project, edges_out: list[dict], T: dict) -> list[dict]:
+    by_id = {e["id"]: e for e in edges_out}
+    out = []
+    for hs in project.heat_sinks:
+        conv = by_id.get(f"hs:conv:{hs.id}")
+        mount = by_id.get(f"hs:mount:{hs.id}")
+        rad = by_id.get(f"hs:rad:{hs.id}")
+        if not conv or not mount:
+            continue
+        c, mc = conv["calc"], mount["calc"]
+        T_base = T[f"heatsink:{hs.id}"]
+        q_total = mount["heat_flow_w"]
+        r_conv = conv["resistance_k_w"]
+        r_sink = None  # base-to-fluid resistance with radiation in parallel
+        if q_total and abs(q_total) > 1e-12:
+            fluid_T = T[conv["b"]]
+            r_sink = (T_base - fluid_T) / q_total
+        out.append({
+            "id": hs.id, "name": hs.name, "mount": hs.mount, "base_temperature_k": T_base,
+            "heat_w": q_total, "convection_w": conv["heat_flow_w"], "radiation_w": rad["heat_flow_w"] if rad else None,
+            "h_w_m2k": c.get("h_w_m2k"), "regime": c.get("regime"), "fin_efficiency": c.get("fin_efficiency"),
+            "overall_efficiency": c.get("overall_efficiency"), "fin_spacing_m": c["inputs"]["fin_spacing_m"],
+            "optimum_spacing_m": c.get("optimum_spacing_m"), "total_area_m2": c["inputs"]["total_area_m2"],
+            "approach_velocity_m_s": c["inputs"]["approach_velocity_m_s"],
+            "channel_velocity_m_s": c["inputs"]["channel_velocity_m_s"], "configuration": c["inputs"]["configuration"],
+            "rayleigh": (c.get("convection") or {}).get("rayleigh"), "reynolds": (c.get("convection") or {}).get("reynolds"),
+            "R_contact_k_w": mc["R_contact_k_w"], "R_tim_k_w": mc["R_tim_k_w"], "R_base_k_w": mc["R_base_k_w"],
+            "R_spreading_k_w": mc["R_spreading_k_w"], "R_convection_k_w": r_conv, "R_sink_to_fluid_k_w": r_sink,
+            "within_validity_range": c.get("within_validity_range", True), "notes": c.get("notes", []),
+        })
+    return out
+
+
+def _curve_samples(fn, q_max: float, n: int = 41) -> list[list[float]]:
+    return [[q_max * i / (n - 1), fn(q_max * i / (n - 1))] for i in range(n)]
+
+
+def airflow_analysis(project: Project) -> dict:
+    """Flow-path / fan operating point for the steady (enabled) fan set, without a thermal solve.
+
+    Usable while the rest of the model is incomplete: only airflow-related validation errors block it."""
+    issues = [i for i in validate(project) if i.severity == "error"
+              and i.code in ("invalid_fan_curve", "no_flow_path", "invalid_vent", "invalid_airflow", "invalid_geometry",
+                             "invalid_resistance") and (i.path or "").split("[")[0] in ("fans", "vents", "airflow", "enclosure")]
+    if issues:
+        return {"status": "failed", "issues": [i.as_dict() for i in issues]}
+    env = project.environment
+    rho = air.density(env.ambient_temperature_k, env.pressure_pa)
+    vent_area = sum(vent_effective_area(v) for v in project.vents)
+    c_sys = af.system_coefficient(rho, vent_area, project.airflow.additional_resistance_pa_s2_m6)
+    on = [f for f in project.fans if f.enabled]
+    curves = {f.id: af.FanCurve.from_points([(q.flow_m3_s, q.pressure_pa) for q in f.curve], rho / f.curve_density_kg_m3)
+              for f in on if f.airflow_mode == "curve"}
+    fixed = {f.id: f.operating_airflow_m3_s for f in on if f.airflow_mode == "manual"}
+    op = af.operating_point(curves, fixed, c_sys)
+    q_free = sum(c.free_air_flow for c in curves.values()) + sum(fixed.values())
+    q_max = max(q_free, op.total_flow_m3_s, 1e-6) * 1.1
+    fans = []
+    for f in project.fans:
+        entry = {"id": f.id, "name": f.name, "enabled": f.enabled, "mode": f.airflow_mode,
+                 "flow_m3_s": op.fan_flows_m3_s.get(f.id, 0.0) if f.enabled else 0.0}
+        if f.id in curves:
+            cv = curves[f.id]
+            entry.update({"free_air_flow_m3_s": cv.free_air_flow, "shutoff_pressure_pa": cv.shutoff_pressure,
+                          "pressure_pa": op.pressure_pa, "stalled": f.id in op.stalled,
+                          "curve": [[q, pp] for q, pp in ((q, cv.pressure(q)) for q, _ in cv.points)]})
+        fans.append(entry)
+    combined = None
+    if curves:
+        p_hi = max(c.shutoff_pressure for c in curves.values())
+        combined = [[sum(c.flow_at(p_hi * i / 40) for c in curves.values()) + sum(fixed.values()), p_hi * i / 40]
+                    for i in range(41)]
+        combined.sort()
+    cav = cavity_size(project)
+    stack = stack_groups(project, cav) if project.vents and project.airflow.stack_ventilation else None
+    return {
+        "status": "ok",
+        "rho_inlet_kg_m3": rho,
+        "vent_effective_area_m2": vent_area,
+        "additional_resistance_pa_s2_m6": project.airflow.additional_resistance_pa_s2_m6,
+        "system_coefficient_pa_s2_m6": c_sys,
+        "total_flow_m3_s": op.total_flow_m3_s,
+        "operating_pressure_pa": op.pressure_pa,
+        "fans": fans,
+        "notes": op.notes,
+        "system_curve": _curve_samples(lambda q: c_sys * q * q, q_max),
+        "fan_curve_combined": combined,
+        "stack": stack,
+        "flow_path_defined": c_sys > 0,
+    }
+
+
+def _airflow_results(project: Project, built: BuiltModel, edges_out: list[dict]) -> dict:
+    if not project.fans and not project.vents:
+        return {}
+    out = airflow_analysis(project)
+    stack_edge = next((e for e in edges_out if e["id"] == "stack"), None)
+    if stack_edge:
+        out["stack_flow_m3_s"] = stack_edge["calc"].get("airflow_m3_s")
+        out["stack_heat_w"] = stack_edge["heat_flow_w"]
+    vent_edge = next((e for e in edges_out if e["id"] == "vent"), None)
+    if vent_edge:
+        out["fan_ventilation_heat_w"] = vent_edge["heat_flow_w"]
+    return out

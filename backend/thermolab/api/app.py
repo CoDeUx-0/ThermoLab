@@ -14,9 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from ..demo import demo_project
+from ..demo import advanced_cooling_project, demo_project
 from ..engine.enclosure import validate
-from ..engine.runner import ENGINE_VERSION, input_hash, run_steady, run_transient
+from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
 from ..report import render_report
@@ -74,7 +74,7 @@ def materials():
 
 class CreateProject(BaseModel):
     name: str = "Untitled enclosure"
-    template: Literal["blank", "demo"] = "blank"
+    template: Literal["blank", "demo", "demo_advanced"] = "blank"
 
 
 @app.get("/api/projects")
@@ -93,6 +93,9 @@ def list_projects(include_archived: bool = False, q: str | None = Query(None)):
 def create_project(body: CreateProject):
     if body.template == "demo":
         p = demo_project(body.name if body.name != "Untitled enclosure" else "Demo — Embedded controller enclosure")
+    elif body.template == "demo_advanced":
+        p = advanced_cooling_project(body.name if body.name != "Untitled enclosure"
+                                     else "Demo — Vented enclosure with heat sinks")
     else:
         p = Project(
             name=body.name,
@@ -210,6 +213,12 @@ def get_run(pid: str, rid: str):
     if r is None:
         raise HTTPException(404, "Run not found")
     return r
+
+
+@app.post("/api/airflow")
+def airflow_document(project: Project):
+    """Fan operating point and flow-path curves for an unsaved document (no thermal solve)."""
+    return airflow_analysis(project)
 
 
 @app.post("/api/solve/steady")

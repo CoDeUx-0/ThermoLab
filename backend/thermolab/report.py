@@ -78,6 +78,9 @@ def render_report(run: dict, transient: dict | None = None) -> str:
             m = cn["model"]
             if m["type"] == "resistance":
                 desc = f"R = {m['resistance_k_w']:g} K/W"
+            elif m["type"] == "heat_pipe":
+                desc = f"Heat pipe: R = {m['resistance_k_w']:g} K/W" + (
+                    f", Q_max = {m['max_heat_w']:g} W" if m.get("max_heat_w") is not None else ", Q_max not given")
             else:
                 layers = " + ".join(f"{l['material_id']} {l['thickness_m'] * 1e3:g} mm" for l in m["layers"])
                 desc = f"A = {m['area_m2'] * 1e6:.1f} mm²; {layers}; R''c = {m['contact_resistance_m2k_w']:g} m²K/W"
@@ -85,10 +88,33 @@ def render_report(run: dict, transient: dict | None = None) -> str:
         h(_table(["Name", "From", "To", "Model"], rows))
     if p["fans"]:
         h("<h3>Cooling " + _tag("in") + "</h3>")
-        h(_table(["Fan", "Enabled", "Inlet face", "Operating airflow (m³/h)", "Rated free air (m³/h)", "Heat to air (W)"],
-                 [[escape(f["name"]), "yes" if f["enabled"] else "no", f["face"], f"{f['operating_airflow_m3_s'] * 3600:.2f}",
+        h(_table(["Fan", "Enabled", "Inlet face", "Airflow input", "Rated free air (m³/h)", "Heat to air (W)"],
+                 [[escape(f["name"]), "yes" if f["enabled"] else "no", f["face"],
+                   (f"fan curve, {len(f.get('curve') or [])} points (ρ_ref {f.get('curve_density_kg_m3', 1.2):g} kg/m³)"
+                    if f.get("airflow_mode") == "curve" else f"fixed {f['operating_airflow_m3_s'] * 3600:.2f} m³/h"),
                    _n(f["rated_free_air_flow_m3_s"] and f["rated_free_air_flow_m3_s"] * 3600, "{:.2f}"),
                    f"{f['heat_to_air_w']:g}"] for f in p["fans"]]))
+    if p.get("vents"):
+        h("<h3>Vent openings " + _tag("in") + "</h3>")
+        h(_table(["Vent", "Face", "Size (mm)", "Free-area ratio", "Discharge coeff.", "Effective area (mm²)"],
+                 [[escape(v["name"]), v["face"], f"{mm(v['width_m'])} × {mm(v['height_m'])}", f"{v['free_area_ratio']:g}",
+                   f"{v['discharge_coefficient']:g}",
+                   f"{v['width_m'] * v['height_m'] * v['free_area_ratio'] * v['discharge_coefficient'] * 1e6:.1f}"]
+                  for v in p["vents"]]))
+        af = p.get("airflow") or {}
+        h(f"<p class='small'>Additional flow resistance K = {af.get('additional_resistance_pa_s2_m6', 0):g} Pa·s²/m⁶; "
+          f"stack ventilation {'modelled' if af.get('stack_ventilation', True) else 'excluded'}.</p>")
+    if p.get("heat_sinks"):
+        h("<h3>Heat sinks " + _tag("in") + "</h3>")
+        h(_table(["Heat sink", "Mount", "Material", "Base L × W × t (mm)", "Fins (N × H × t, mm)", "Channels along", "Interface"],
+                 [[escape(hs["name"]), escape(hs["mount"]), escape(hs["material_id"]),
+                   f"{mm(hs['length_m'])} × {mm(hs['width_m'])} × {mm(hs['base_thickness_m'])}",
+                   f"{hs['fin_count']} × {mm(hs['fin_height_m'])} × {mm(hs['fin_thickness_m'])}", hs["fin_direction"],
+                   escape((f"{hs['interface']['material_id']} {hs['interface']['thickness_m'] * 1e3:g} mm"
+                           if hs["interface"].get("material_id") else "none")
+                          + (f", R''c {hs['interface']['contact_resistance_m2k_w']:g} m²K/W"
+                             if hs["interface"].get("contact_resistance_m2k_w") else ""))]
+                  for hs in p["heat_sinks"]], "small"))
     h("</section>")
 
     # 3. Material properties
@@ -118,6 +144,9 @@ def render_report(run: dict, transient: dict | None = None) -> str:
 <li>Convection (Newton): Q = hA(T<sub>s</sub> − T<sub>f</sub>), R<sub>conv</sub> = 1/(hA), h = Nu·k/L</li>
 <li>Radiation (Stefan–Boltzmann): Q = εσA(T<sub>s</sub><sup>4</sup> − T<sub>sur</sub><sup>4</sup>), temperatures in K</li>
 <li>Ventilation: Q = ρ c<sub>p</sub> V̇ (T<sub>air</sub> − T<sub>inlet</sub>)</li>
+<li>Fan operating point: p<sub>fan</sub>(V̇) = Δp<sub>sys</sub>(V̇) = (ρ/(2A<sub>eff</sub><sup>2</sup>) + K) V̇<sup>2</sup>, A<sub>eff</sub> = Σ C<sub>d</sub> φ A</li>
+<li>Stack ventilation: V̇ = A* √(2 g H (T<sub>in</sub> − T<sub>out</sub>)/T<sub>in</sub>), 1/A*<sup>2</sup> = 1/A<sub>in</sub><sup>2</sup> + 1/A<sub>out</sub><sup>2</sup></li>
+<li>Fins: η<sub>f</sub> = tanh(mL<sub>c</sub>)/(mL<sub>c</sub>), m = √(2h/(kt)); η<sub>o</sub> = 1 − (N A<sub>f</sub>/A<sub>t</sub>)(1 − η<sub>f</sub>); R<sub>conv</sub> = 1/(η<sub>o</sub> h A<sub>t</sub>)</li>
 <li>Nodal energy balance (steady): Σ<sub>j</sub> G<sub>ij</sub>(T<sub>i</sub> − T<sub>j</sub>) = Q<sub>i</sub></li>
 <li>Transient (lumped): C<sub>i</sub> dT<sub>i</sub>/dt = Q<sub>i</sub> − Σ<sub>j</sub> G<sub>ij</sub>(T<sub>i</sub> − T<sub>j</sub>), C = ρ c<sub>p</sub> V</li>
 </ul></section>""")
@@ -157,9 +186,50 @@ def render_report(run: dict, transient: dict | None = None) -> str:
               for c in r["components"]]))
     h("</section>")
 
+    if r.get("heat_sinks"):
+        h("<section><h2>9a. Heat-sink results " + _tag("calc") + "</h2>")
+        h("<p class='small'>Base temperature is the single sink node. h is the channel-averaged coefficient from the "
+          "fin-channel correlation named in the regime; the resistance chain runs from the source through the interface, "
+          "base conduction and spreading to the fins and into the fluid.</p>")
+        rows = []
+        for x in r["heat_sinks"]:
+            rows.append([escape(x["name"]), _c(x["base_temperature_k"]), f"{x['heat_w']:.2f}", _n(x["h_w_m2k"]),
+                         escape(x["regime"] or "—"), _n(x["fin_efficiency"]), _n(x["overall_efficiency"]),
+                         f"{x['fin_spacing_m'] * 1e3:.2f}" + (f" (opt. {x['optimum_spacing_m'] * 1e3:.2f})" if x.get("optimum_spacing_m") else ""),
+                         _n(x["channel_velocity_m_s"]),
+                         " + ".join(f"{_n(x[k])}" for k in ("R_contact_k_w", "R_tim_k_w", "R_base_k_w", "R_spreading_k_w", "R_convection_k_w")),
+                         "yes" if x["within_validity_range"] else "<b>no</b>"])
+        h(_table(["Heat sink", "Base (°C)", "Heat (W)", "h (W/m²K)", "Regime", "η_f", "η_o", "Fin gap (mm)",
+                  "Channel velocity (m/s)", "R contact + TIM + base + spreading + conv (K/W)", "In validity range"], rows, "small"))
+        notes = [n for x in r["heat_sinks"] for n in x.get("notes", [])]
+        if notes:
+            h("<ul class='small'>" + "".join(f"<li>{escape(n)}</li>" for n in dict.fromkeys(notes)) + "</ul>")
+        h("</section>")
+
+    a = r.get("airflow") or {}
+    if a.get("status") == "ok":
+        h("<section><h2>9b. Airflow " + _tag("calc") + "</h2>")
+        rows = [["Inlet air density", f"{a['rho_inlet_kg_m3']:.4f} kg/m³"],
+                ["Vent effective area Σ Cd φ A", f"{a['vent_effective_area_m2'] * 1e6:.1f} mm²"],
+                ["System coefficient C (Δp = C V̇²)", f"{a['system_coefficient_pa_s2_m6']:.4g} Pa·s²/m⁶"],
+                ["Total fan airflow", f"{a['total_flow_m3_s'] * 3600:.2f} m³/h ({a['total_flow_m3_s'] / 4.71947e-4:.2f} CFM)"],
+                ["Operating static pressure", f"{a['operating_pressure_pa']:.2f} Pa"]]
+        if a.get("stack_flow_m3_s") is not None:
+            rows.append(["Stack (buoyancy) airflow", f"{a['stack_flow_m3_s'] * 3600:.3f} m³/h"])
+        h(_table(["Quantity", "Value"], rows))
+        fr = [[escape(f["name"]), "yes" if f["enabled"] else "no", f["mode"], f"{f['flow_m3_s'] * 3600:.2f}",
+               _n(f.get("free_air_flow_m3_s") and f["free_air_flow_m3_s"] * 3600, "{:.2f}"),
+               (f"{100 * f['flow_m3_s'] / f['free_air_flow_m3_s']:.0f} %" if f.get("free_air_flow_m3_s") else "—"),
+               ("<b>possible stall region</b>" if f.get("stalled") else "")] for f in a["fans"]]
+        if fr:
+            h(_table(["Fan", "Enabled", "Mode", "Installed flow (m³/h)", "Free-air flow (m³/h)", "Share of free air", ""], fr))
+        for n in a.get("notes", []):
+            h(f"<p class='small'>{escape(n)}</p>")
+        h("</section>")
+
     if transient and transient["result"]["status"] == "converged":
         tr = transient["result"]
-        h(f"<section><h2>9b. Transient response " + _tag("calc") + f"</h2><p class='small'>Run {escape(transient['label'])}: "
+        h(f"<section><h2>9c. Transient response " + _tag("calc") + f"</h2><p class='small'>Run {escape(transient['label'])}: "
           f"{tr['solver']['method']}, Δt = {tr['solver']['time_step_s']:g} s, duration {tr['solver']['duration_s']:g} s.</p>")
         h(_svg_plot(tr))
         h(_table(["Node", "Final (°C)", "Peak (°C)", "Time to limit (s)", "Time to threshold (s)"],

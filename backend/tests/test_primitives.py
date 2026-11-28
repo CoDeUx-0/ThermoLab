@@ -78,11 +78,17 @@ def test_churchill_chu_formula():
     est = corr.natural_vertical_plate(Ts, Tinf, L)
     pr = air.properties(320.0).pr
     ra = est.ra
-    nu = (0.825 + 0.387 * ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+    assert ra < 1e9 and "9.27" in est.reference  # laminar form
+    nu = 0.68 + 0.670 * ra**0.25 / (1 + (0.492 / pr) ** (9 / 16)) ** (4 / 9)
     assert est.nu == pytest.approx(nu)
     assert est.h == pytest.approx(nu * air.conductivity(320.0) / L)
     # Typical natural convection in air: a few W/m^2K
     assert 3 < est.h < 8
+    # Above Ra = 1e9 the full-range form (Eq. 9.26) is used
+    big = corr.natural_vertical_plate(340.0, 300.0, 3.0)
+    assert big.ra > 1e9 and "9.26" in big.reference
+    nu26 = (0.825 + 0.387 * big.ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+    assert big.nu == pytest.approx(nu26)
 
 
 def test_horizontal_plate_regimes():

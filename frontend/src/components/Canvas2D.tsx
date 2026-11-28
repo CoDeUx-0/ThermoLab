@@ -5,6 +5,7 @@ import type { ComponentResult } from '../types/results'
 import { thermalColor, thermalInk, niceTicks, thermalRange } from '../lib/thermal'
 import { C0, fmt } from '../lib/units'
 import { Icon, IconButton, Segmented } from './ui'
+import { FACE_NORMAL, sinkBounds, sinkParts, ventBox, type Box } from '../lib/cooling'
 
 export type View = 'top' | 'front' | 'side'
 type Ax = 'x' | 'y' | 'z'
@@ -392,6 +393,57 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
         {project.fans.map((fan) => <FanGlyph key={fan.id} fan={fan} view={view} cav={cav} t={t} toScreen={toScreen}
           selected={selection.type === 'fan' && selection.id === fan.id} onSelect={() => select({ type: 'fan', id: fan.id })} />)}
 
+        {/* heat sinks (base + fins, projected) */}
+        {project.heat_sinks.map((hs) => {
+          const parts = sinkParts(hs, project)
+          if (!parts) return null
+          const isSel = selection.type === 'heatsink' && selection.id === hs.id
+          const r = results?.heat_sinks?.find((x) => x.id === hs.id)
+          const fill = showResults && r && tRange ? thermalColor((r.base_temperature_k - tRange.lo) / (tRange.hi - tRange.lo)) : 'var(--color-raised)'
+          const stroke = isSel ? 'var(--color-accent)' : showResults && r ? 'var(--color-bg)' : 'var(--color-fg-subtle)'
+          const rect = (b: Box, k: string, w = 1) => {
+            const a = toScreen(mm(b.lo[A.h]), mm(b.hi[A.v])), c = toScreen(mm(b.hi[A.h]), mm(b.lo[A.v]))
+            return <rect key={k} x={a.x} y={a.y} width={Math.max(c.x - a.x, 0.75)} height={Math.max(c.y - a.y, 0.75)} strokeWidth={w} style={{ fill, stroke }} />
+          }
+          return (
+            <g key={hs.id} onPointerDown={(e) => { e.stopPropagation(); select({ type: 'heatsink', id: hs.id }) }}
+              onPointerEnter={() => setHover(`hs:${hs.id}`)} onPointerLeave={() => setHover(null)}
+              style={{ cursor: 'pointer' }} opacity={showResults && stale ? 0.75 : 0.95}>
+              <title>{hs.name}{r ? ` · base ${fmt(r.base_temperature_k - C0, 1)} °C` : ''}</title>
+              {rect(parts.base, 'base', isSel ? 1.5 : 1)}
+              {parts.fins.map((f, i) => rect(f, `f${i}`, isSel ? 1.25 : 0.75))}
+              {(() => {
+                // name tag above the sink (it covers its component in the top view)
+                const bb = sinkBounds(hs, project)!
+                const tl = toScreen(mm(bb.lo[A.h]), mm(bb.hi[A.v]))
+                const wpx = (bb.hi[A.h] - bb.lo[A.h]) * 1000 * zoom
+                if (wpx < 50 && !isSel) return null
+                return <text x={tl.x} y={tl.y - 4} fontSize={10} pointerEvents="none"
+                  style={{ fill: isSel ? 'var(--color-accent)' : 'var(--color-fg)', paintOrder: 'stroke', stroke: 'var(--color-bg)', strokeWidth: 3, strokeLinejoin: 'round' }}>
+                  {hs.name}{showResults && r ? ` · ${fmt(r.base_temperature_k - C0, 1)} °C` : ''}</text>
+              })()}
+            </g>
+          )
+        })}
+
+        {/* vent openings */}
+        {project.vents.map((v) => {
+          const b = ventBox(v, project)
+          const isSel = selection.type === 'vent' && selection.id === v.id
+          const col = isSel ? 'var(--color-accent)' : 'var(--color-info)'
+          const a = toScreen(mm(b.lo[A.h]), mm(b.hi[A.v])), c = toScreen(mm(b.hi[A.h]), mm(b.lo[A.v]))
+          const faceOn = FACE_NORMAL[v.face] === A.d
+          return (
+            <g key={v.id} onPointerDown={(e) => { e.stopPropagation(); select({ type: 'vent', id: v.id }) }} style={{ cursor: 'pointer' }}>
+              <title>{v.name} · {v.face} face</title>
+              <rect x={a.x - 3} y={a.y - 3} width={c.x - a.x + 6} height={c.y - a.y + 6} fill="transparent" />
+              <rect x={a.x} y={a.y} width={Math.max(c.x - a.x, 1)} height={Math.max(c.y - a.y, 1)} strokeWidth={isSel ? 1.75 : 1.25}
+                strokeDasharray={faceOn ? '4 2' : undefined} style={{ fill: faceOn ? 'transparent' : 'var(--color-bg)', stroke: col }} />
+              {(isSel || faceOn) && <text x={(a.x + c.x) / 2} y={a.y - 4} textAnchor="middle" fontSize={10} style={{ fill: col, paintOrder: 'stroke', stroke: 'var(--color-bg)', strokeWidth: 3, strokeLinejoin: 'round' }}>{v.name}</text>}
+            </g>
+          )
+        })}
+
         {/* connections */}
         {showLinks && project.connections.map((cn) => {
           const pa = endpoint(cn.a, cn.b, project, view, cav, t)
@@ -611,6 +663,11 @@ function endpoint(ref: string, other: string, project: Project, view: View, cav:
       return { h: mm(c.position_m[A.h] + c.size_m[A.h] / 2), v: mm(c.position_m[A.v] + c.size_m[A.v] / 2) }
     }
     if (r === 'air') return { h: cav[A.h] * 0.92, v: cav[A.v] * 0.9 }
+    if (r.startsWith('heatsink:')) {
+      const hs = project.heat_sinks.find((x) => `heatsink:${x.id}` === r)
+      const bb = hs ? sinkBounds(hs, project) : null
+      return bb ? { h: mm(bb.lo[A.h] + bb.hi[A.h]) / 2, v: mm(bb.lo[A.v] + bb.hi[A.v]) / 2 } : null
+    }
     return null
   }
   if (ref.startsWith('wall:')) {

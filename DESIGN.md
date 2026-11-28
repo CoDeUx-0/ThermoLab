@@ -52,6 +52,12 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
 - Picking: a connection line wins over what it crosses, except the parts it connects; opaque walls block what is behind them.
 - WebGL colours are read from the CSS tokens at runtime (`lib/tokens.ts`), never duplicated.
 
+## Cooling elements (Phase 4)
+- **Heat sinks** draw as base + individual fins (2D projected boxes, 3D meshes), neutral `raised` fill with `fg-subtle` edges; in results they take the thermal colour of their base node, so the legend range includes sink bases. A name tag sits above the sink because a component-mounted sink covers its component in the top view.
+- **Vents** draw in `info`: a slab cut into the wall (edge-on views) or a dashed outline (face-on view); in 3D a dark slab with grille bars.
+- **Fan curve editor**: point table (flow unit switch CFM / m³/h) + live operating-point chart (`XYChart`): fan curve `accent`, system curve `warn`, operating point `fg` dot with a drop line, stall region (< 25 % free-air flow) as a `warn` 8 % band. States: computing (spinner in the section header), invalid curve (inline `danger` list), no flow path (`danger` message from the engine), disabled fan (dashed curve).
+- **Resistance chain** bar (contact · interface · base · spreading · convection) uses `fg-subtle`, `info`, `ok`, `warn`, `accent`; values are listed beside the bar, so colour is never the only carrier.
+
 ## Layout
 Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 220 px (resizable, collapsible). Canvas fills the rest.
 
@@ -64,3 +70,6 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — 3D view added as a lazily loaded chunk (three.js ≈148 kB gzip, only fetched on first use). Rationale: most sessions stay in 2D; first paint must not pay for WebGL.
 - 2026-11-28 — 3D colours one flat value per component and per wall face; no interpolated surfaces, consistent with the lumped model (principle 5).
 - 2026-11-28 — Floating canvas toolbars wrap instead of overflowing in narrow panes (Analyze); segmented labels never break.
+- 2026-11-28 — New charts and canvas overlays reference colour tokens through CSS variables (`var(--color-*)`) instead of hex literals. Older chart code still has hex literals and should be migrated.
+- 2026-11-28 — The fan curve chart is computed live from the unsaved document (`POST /api/airflow`, debounced 250 ms), so editing a curve or a vent gives immediate feedback without running the thermal solve.
+- 2026-11-28 — Toggle knob positioned with `left-0` (it drifted past the track because the button centres its content).

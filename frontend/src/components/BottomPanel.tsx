@@ -60,7 +60,15 @@ function Messages({ issues, runError }: { issues: Issue[]; runError: string | nu
           energy balance error {steady.result.summary.energy_balance_error.toExponential(1)}.</span></li>
       )}
       {sorted.map((i, k) => {
-        const comp = i.refs.map((r) => project.components.find((c) => c.id === r)).find(Boolean)
+        // first referenced object the user can jump to (validation paths like "heat_sinks[0]" also resolve)
+        const m = /^(heat_sinks|vents|fans)\[(\d+)\]/.exec(i.path ?? '')
+        const byPath = m ? (project[m[1] as 'heat_sinks' | 'vents' | 'fans'][Number(m[2])] as { id: string; name: string } | undefined) : undefined
+        const target = i.refs.map((r): { type: 'component' | 'heatsink' | 'fan' | 'vent'; id: string; name: string } | undefined => {
+          const c = project.components.find((x) => x.id === r); if (c) return { type: 'component', id: c.id, name: c.name }
+          const h = project.heat_sinks.find((x) => x.id === r); if (h) return { type: 'heatsink', id: h.id, name: h.name }
+          const f = project.fans.find((x) => x.id === r); if (f) return { type: 'fan', id: f.id, name: f.name }
+          return undefined
+        }).find(Boolean) ?? (byPath && m ? { type: m[1] === 'heat_sinks' ? 'heatsink' as const : m[1] === 'vents' ? 'vent' as const : 'fan' as const, id: byPath.id, name: byPath.name } : undefined)
         return (
           <li key={k} className="flex gap-2 px-3 py-2">
             <span className={i.severity === 'error' ? 'text-danger' : i.severity === 'warning' ? 'text-warn' : 'text-info'}>
@@ -68,7 +76,7 @@ function Messages({ issues, runError }: { issues: Issue[]; runError: string | nu
             </span>
             <span className="min-w-0 flex-1 text-fg">{i.message}
               <span className="ml-2 font-mono text-[11px] text-fg-subtle">{i.code}</span></span>
-            {comp && <button className="shrink-0 text-xs text-accent hover:underline" onClick={() => select({ type: 'component', id: comp.id })}>Select {comp.name}</button>}
+            {target && <button className="shrink-0 text-xs text-accent hover:underline" onClick={() => select({ type: target.type, id: target.id })}>Select {target.name}</button>}
           </li>
         )
       })}

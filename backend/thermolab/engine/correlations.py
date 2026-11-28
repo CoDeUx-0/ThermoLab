@@ -7,7 +7,15 @@ and the flag is surfaced to the user as a warning.
 
 References (Incropera, DeWitt, Bergman, Lavine, *Fundamentals of Heat and Mass Transfer*,
 7th ed., Wiley 2011):
-- Eq. 9.26  Churchill & Chu, vertical plate, all Ra.
+- Eq. 9.27  Churchill & Chu, vertical plate, laminar form (Ra <= 1e9; slightly better accuracy).
+- Eq. 9.26  Churchill & Chu, vertical plate, all Ra (used above 1e9).
+- Eq. 9.45  Bar-Cohen & Rohsenow (1984), vertical parallel-plate channels (fin arrays), symmetric
+            isothermal plates: Nu_S = [576/(Ra_S S/L)^2 + 2.87/(Ra_S S/L)^1/2]^-1/2.
+- Eq. 9.47  Optimum spacing of isothermal parallel plates, S_opt = 2.71 (Ra_S / (S^3 L))^-1/4.
+
+Forced convection through plate-fin channels: Teertstra, Yovanovich & Culham (2000), "Analytical
+forced convection modeling of plate fin heat sinks", J. Electronics Manufacturing 10(4) — composite
+of fully developed and developing-flow limits, valid 0.26 < Re_b* < 175.
 - Eq. 9.30/9.31  Horizontal plate, upper surface of hot plate (or lower surface of cold plate).
 - Eq. 9.32  Horizontal plate, lower surface of hot plate (or upper surface of cold plate).
 - Eq. 7.30  Laminar flat plate, average Nu (isothermal surface).
@@ -68,15 +76,23 @@ def rayleigh(Ts: float, Tinf: float, L: float, p: float = air.STANDARD_PRESSURE)
 
 
 def natural_vertical_plate(Ts: float, Tinf: float, L: float, p: float = air.STANDARD_PRESSURE) -> ConvectionEstimate:
-    """Churchill & Chu (1975), Incropera Eq. 9.26. L = plate height."""
+    """Churchill & Chu, vertical plate. L = plate height.
+
+    Laminar form (Incropera Eq. 9.27) for Ra <= 1e9, full-range form (Eq. 9.26) above.
+    """
     _check_length(L)
     ra, props = rayleigh(Ts, Tinf, L, p)
     pr = props.pr
-    nu = (0.825 + 0.387 * ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+    if ra <= 1e9:
+        nu = 0.68 + 0.670 * ra**0.25 / (1 + (0.492 / pr) ** (9 / 16)) ** (4 / 9)
+        name, ref = "Churchill-Chu, vertical plate, laminar (natural)", "Incropera 7th ed., Eq. 9.27"
+    else:
+        nu = (0.825 + 0.387 * ra ** (1 / 6) / (1 + (0.492 / pr) ** (9 / 16)) ** (8 / 27)) ** 2
+        name, ref = "Churchill-Chu, vertical plate (natural)", "Incropera 7th ed., Eq. 9.26"
     est = ConvectionEstimate(
         h=nu * props.k / L,
-        correlation="Churchill-Chu, vertical plate (natural)",
-        reference="Incropera 7th ed., Eq. 9.26",
+        correlation=name,
+        reference=ref,
         nu=nu,
         length_m=L,
         film_temperature_k=props.T,
@@ -192,6 +208,71 @@ def natural(orientation: Orientation, Ts: float, Tinf: float, L: float, p: float
     if orientation == "vertical":
         return natural_vertical_plate(Ts, Tinf, L, p)
     return natural_horizontal_plate(Ts, Tinf, L, surface_faces_up=(orientation == "horizontal_up"), p=p)
+
+
+def natural_fin_channel(
+    Ts: float, Tinf: float, spacing: float, length: float, p: float = air.STANDARD_PRESSURE
+) -> ConvectionEstimate:
+    """Bar-Cohen & Rohsenow composite for vertical isothermal parallel plates (Incropera Eq. 9.45).
+
+    spacing = gap S between adjacent fins, length = plate height L along the (vertical) channel.
+    h is referred to the plate surface: h = Nu_S k / S.
+    """
+    _check_length(spacing)
+    _check_length(length)
+    ra_s, props = rayleigh(Ts, Tinf, spacing, p)
+    x = ra_s * spacing / length
+    nu = (576.0 / x**2 + 2.87 / x**0.5) ** -0.5
+    est = ConvectionEstimate(
+        h=nu * props.k / spacing,
+        correlation="Bar-Cohen & Rohsenow, vertical parallel-plate channels (natural)",
+        reference="Incropera 7th ed., Eq. 9.45 (symmetric isothermal plates)",
+        nu=nu, length_m=spacing, film_temperature_k=props.T, ra=ra_s,
+    )
+    _air_range_note(est, props)
+    return est
+
+
+def optimum_plate_spacing(Ts: float, Tinf: float, length: float, p: float = air.STANDARD_PRESSURE) -> float:
+    """Spacing that maximises heat transfer from an isothermal plate array (Incropera Eq. 9.47)."""
+    _check_length(length)
+    props = air.properties(0.5 * (Ts + Tinf), p)
+    dT = max(abs(Ts - Tinf), MIN_DELTA_T)
+    ra_over_s3 = G0 * props.beta * dT / (props.nu * props.alpha)  # Ra_S / S^3
+    return 2.71 * (ra_over_s3 / length) ** -0.25
+
+
+def forced_fin_channel(
+    Ts: float, Tinf: float, channel_velocity: float, spacing: float, length: float,
+    p: float = air.STANDARD_PRESSURE,
+) -> ConvectionEstimate:
+    """Teertstra, Yovanovich & Culham (2000) composite model for plate-fin channels.
+
+    Re_b* = (V b / nu)(b / L);
+    Nu_b = [ (Re_b* Pr / 2)^-3 + (0.664 sqrt(Re_b*) Pr^1/3 sqrt(1 + 3.65 / sqrt(Re_b*)))^-3 ]^-1/3
+    with b the channel spacing, V the mean channel velocity, L the flow length. h = Nu_b k / b.
+    """
+    _check_length(spacing)
+    _check_length(length)
+    if channel_velocity <= 0:
+        raise ValueError("Forced convection requires a positive velocity")
+    props = air.properties(0.5 * (Ts + Tinf), p)
+    re_star = channel_velocity * spacing / props.nu * spacing / length
+    pr = props.pr
+    fd = re_star * pr / 2
+    dev = 0.664 * re_star**0.5 * pr ** (1 / 3) * (1 + 3.65 / re_star**0.5) ** 0.5
+    nu = (fd**-3 + dev**-3) ** (-1 / 3)
+    valid = 0.26 <= re_star <= 175
+    est = ConvectionEstimate(
+        h=nu * props.k / spacing,
+        correlation="Teertstra et al., plate-fin channel flow (forced)",
+        reference="Teertstra, Yovanovich & Culham, J. Electron. Manuf. 10 (2000)",
+        nu=nu, length_m=spacing, film_temperature_k=props.T, re=re_star, valid=valid,
+    )
+    if not valid:
+        est.notes.append(f"Re_b* = {re_star:.3g} outside correlation range [0.26, 175]")
+    _air_range_note(est, props)
+    return est
 
 
 def _check_length(L: float) -> None:

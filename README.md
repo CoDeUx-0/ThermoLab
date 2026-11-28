@@ -1,6 +1,6 @@
 # ThermoLab
 
-Interactive thermal engineering design and simulation for electronic enclosures. **Phase 1 (functional foundation)** is implemented: build an enclosure, add heat-generating components, define thermal connections and cooling, solve a steady-state or transient thermal network, and inspect traceable results.
+Interactive thermal engineering design and simulation for electronic enclosures. Phases 1–4 are implemented: build an enclosure, add heat-generating components, thermal connections, plate-fin heat sinks, vents and fans (fixed flow or datasheet fan curve), solve a steady-state or transient thermal network, and inspect traceable results in 2D, 3D and charts.
 
 ## Running locally
 
@@ -22,7 +22,7 @@ npm run dev
 cd backend && .venv/Scripts/python -m pytest
 ```
 
-Open the app, choose **Open demonstration project**, then **Run steady** (Ctrl Enter).
+Open the app, choose **Basic demo** or **Cooling demo** (vents, fan curve, heat sinks, fan-failure transient), then **Run steady** (Ctrl Enter). Demo inputs are illustrative.
 
 ## Architecture
 
@@ -48,7 +48,7 @@ frontend/src/        React + TypeScript + Tailwind workspace; hand-built SVG cha
 DESIGN.md            design system: tokens, components, decisions log
 ```
 
-## Engineering model (Phase 1)
+## Engineering model
 
 Lumped thermal-resistance network, SI units internally.
 
@@ -58,6 +58,7 @@ Lumped thermal-resistance network, SI units internally.
 | `component:<id>` | lumped component body / case |
 | `air` | well-mixed internal air |
 | `wall:<face>:in/out` | inner and outer surface of each of the six faces |
+| `heatsink:<id>` | plate-fin heat sink, one node at its base temperature |
 | `ambient`, `surroundings` | fixed-temperature boundaries |
 
 | Path | Model |
@@ -67,19 +68,25 @@ Lumped thermal-resistance network, SI units internally.
 | Wall through-thickness / lateral | k(T)·A/L; lateral 1-D path centroid → shared edge |
 | Wall → ambient | natural or mixed convection, or manual h |
 | Wall → surroundings | εσA(T⁴ − T_sur⁴) as an exact secant conductance |
-| Ventilation | ρ·cp·V̇ (user-supplied installed operating airflow) |
-| User connections | known R, or series layers Σ t/(kA) + R″c/A |
+| Ventilation (fans) | ρ·cp·V̇, V̇ = user estimate **or** fan-curve / flow-path operating point |
+| Fan operating point | p_fan(V̇)·ρ/ρ_ref = (ρ/(2A_eff²) + K)·V̇², A_eff = Σ Cd·φ·A over vents; parallel curve fans share the pressure; flagged below 25 % of free-air flow (stall region) |
+| Stack ventilation | V̇ = A*·√(2gHΔT/T_in), 1/A*² = 1/A_in² + 1/A_out² (vents split at the area-weighted mean height); off while fans run |
+| Heat sink → air | η_o·h·A_t; natural: Bar-Cohen & Rohsenow channel correlation; forced: Teertstra et al. (2000); combined n = 3; fin efficiency tanh(mL_c)/(mL_c) |
+| Source → heat sink | R″c/A + t_TIM/(k·A) + base conduction + spreading resistance (Lee et al. 1995) |
+| User connections | known R, series layers Σ t/(kA) + R″c/A, or heat pipe (vendor R; Q_max transport check) |
 
 **Steady state:** Σ G·ΔT = Q solved by LU; nonlinear terms by Picard iteration; energy balance checked (≤ 1e-6 relative) and reported. Non-convergence, singular or underdetermined models are reported as failures, never as results.
 **Transient:** C·dT/dt = Q − Σ G·ΔT, C = ρ·cp·V; backward Euler with Picard per step; time-step accuracy check uses component time constants on the Schur-reduced system (massless junctions eliminated).
 
 Every run stores the full input snapshot, an input hash, solver settings, all assumptions and all warnings. Each heat path in the Calculations panel shows its formula, correlation, Ra/Re, inputs and reference; out-of-range correlations are flagged, not hidden.
 
-**Not modelled (stated in every result):** internal radiation, fan curves / system pressure loss, spatial temperature fields, contact conduction without a defined connection.
+**Not modelled (stated in every result):** internal radiation, heat-sink pressure drop and flow bypass, wind effects on vents, heat-pipe temperature/orientation dependence, spatial temperature fields, contact conduction without a defined connection. Non-vertical natural-convection sink configurations are evaluated with the vertical-channel correlation and flagged as outside its validated range.
+
+`POST /api/airflow` returns the fan operating point and curves for an unsaved document without a thermal solve (used by the live fan-curve chart).
 
 ## Validation
 
-49 automated tests, including: Fourier/Newton/Stefan–Boltzmann/capacitance/ventilation primitives; air properties vs. Incropera Table A.4; series, parallel, multi-source and bridge networks vs. hand-assembled solutions; radiation-only nonlinear node vs. closed form; transient RC vs. the exact discrete backward-Euler solution and the analytical exponential; discrete energy conservation; ventilation-only enclosure vs. Q/(ρ·cp·V̇) exactly; junction = case + P·R_jc; transient converging to steady state; input-validation failures; storage surviving removal of the data folder at runtime.
+65 automated tests, including: Fourier/Newton/Stefan–Boltzmann/capacitance/ventilation primitives; air properties vs. Incropera Table A.4; series, parallel, multi-source and bridge networks vs. hand-assembled solutions; radiation-only nonlinear node vs. closed form; transient RC vs. the exact discrete backward-Euler solution and the analytical exponential; discrete energy conservation; ventilation-only enclosure vs. Q/(ρ·cp·V̇) exactly; junction = case + P·R_jc; transient converging to steady state; input-validation failures; storage surviving removal of the data folder at runtime. Phase 4: Bar-Cohen–Rohsenow fully developed and isolated-plate asymptotes; optimum fin spacing; Teertstra fully developed and developing limits; fin and overall surface efficiency; spreading resistance → 0 for a full-area source and → the half-space isoflux-disk value 8/(3π²ka) within 5 %; fan operating point vs. the analytic solution for linear curves (single, parallel, density-scaled); vents-only enclosure energy balance against the stack formula; heat-sink network vs. a hand calculation; heat-pipe Q_max warning; schema v1 → v2 upgrade; cooling demo end-to-end through the API.
 
 ## Status vs. roadmap
 
@@ -88,6 +95,9 @@ Every run stores the full input snapshot, an input hash, solver settings, all as
 | 1 Foundation | ✅ projects, design workspace (3 orthographic 2D views + 3D), materials, components, enclosure, steady solver, tests |
 | 2 Dynamic | ✅ transient solver, power/fan schedules, T-vs-t charts, run history · ⏳ ambient-change schedules |
 | 3 Visualisation | ✅ component- and wall-level thermal colouring in 2D and 3D (cutaway / x-ray / solid), charts, run comparison |
-| 4–6 | ⏳ heat sinks, fan curves, spatial solvers, optimisation, assistant |
+| 4 Advanced cooling | ✅ plate-fin heat sinks (component or wall), fin-channel correlations, spreading resistance, fan curves + flow-path operating point, vents, stack ventilation, heat pipes |
+| 5–6 | ⏳ spatial solvers, optimisation, assistant |
+
+Engine 0.2.0 changed two Phase-1 results slightly: Churchill–Chu now uses the laminar form (Incropera Eq. 9.27) for Ra ≤ 10⁹, and the internal velocity uses the free (unobstructed) cross-section. Earlier runs show as out of date until re-run.
 
 Storage is JSON files under `backend/data/` (development). PostgreSQL is planned behind the same `ProjectStore` interface.

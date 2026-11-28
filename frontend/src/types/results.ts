@@ -99,8 +99,77 @@ export interface SteadyResult {
   nodes: NodeResult[]
   edges: EdgeResult[]
   heat_removal: { edge_id: string; label: string; mechanism: string; face: string | null; heat_w: number }[]
+  heat_sinks?: HeatSinkResult[]
+  airflow?: AirflowResult | Record<string, never>
   issues: Issue[]
   assumptions: string[]
+}
+
+export interface HeatSinkResult {
+  id: string
+  name: string
+  mount: string
+  base_temperature_k: number
+  heat_w: number
+  convection_w: number
+  radiation_w: number | null
+  h_w_m2k: number | null
+  regime: string | null
+  fin_efficiency: number | null
+  overall_efficiency: number | null
+  fin_spacing_m: number
+  optimum_spacing_m: number | null
+  total_area_m2: number
+  approach_velocity_m_s: number | null
+  channel_velocity_m_s: number | null
+  configuration: string
+  rayleigh: number | null
+  reynolds: number | null
+  R_contact_k_w: number
+  R_tim_k_w: number
+  R_base_k_w: number
+  R_spreading_k_w: number
+  R_convection_k_w: number | null
+  R_sink_to_fluid_k_w: number | null
+  within_validity_range: boolean
+  notes: string[]
+}
+
+export interface AirflowFan {
+  id: string
+  name: string
+  enabled: boolean
+  mode: 'manual' | 'curve'
+  flow_m3_s: number
+  free_air_flow_m3_s?: number
+  shutoff_pressure_pa?: number
+  pressure_pa?: number
+  stalled?: boolean
+  curve?: [number, number][]
+}
+
+export interface AirflowOk {
+  status: 'ok'
+  rho_inlet_kg_m3: number
+  vent_effective_area_m2: number
+  additional_resistance_pa_s2_m6: number
+  system_coefficient_pa_s2_m6: number
+  total_flow_m3_s: number
+  operating_pressure_pa: number
+  fans: AirflowFan[]
+  notes: string[]
+  system_curve: [number, number][]
+  fan_curve_combined: [number, number][] | null
+  stack: null | { a_in_m2: number; a_out_m2: number; height_m: number; inlets: string[]; outlets: string[] }
+  flow_path_defined: boolean
+}
+
+export type AirflowAnalysis = AirflowOk | { status: 'failed'; issues: Issue[] }
+
+export type AirflowResult = AirflowOk & {
+  stack_flow_m3_s?: number
+  stack_heat_w?: number
+  fan_ventilation_heat_w?: number
 }
 
 export interface TransientSeries {

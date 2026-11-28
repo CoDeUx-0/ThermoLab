@@ -4,6 +4,8 @@ import type { Component, ComponentKind, Project } from '../types/project'
 import { C0, CFM_M3S, fmt, fmtSig } from '../lib/units'
 import { Button, Icon, KIND_ICON, Segmented, StatusChip } from './ui'
 import { addConnection } from './Inspector'
+import { addHeatSink, addVent } from './CoolingInspectors'
+import { ventEffectiveArea } from '../lib/cooling'
 
 type Tab = 'explorer' | 'library' | 'materials'
 
@@ -53,7 +55,6 @@ function Explorer() {
   const p = useWS((s) => s.project)!
   const sel = useWS((s) => s.selection)
   const select = useWS((s) => s.select)
-  const update = useWS((s) => s.update)
   const steady = useWS((s) => s.steady)
   const stale = useStale()
   const res = steady?.result.status === 'converged' ? steady.result : null
@@ -92,25 +93,50 @@ function Explorer() {
           )
         })}
       </Group>
-      <Group title={`Cooling · ${p.fans.length}`}
-        action={<Button size="sm" variant="ghost" aria-label="Add fan" icon={<Icon.Plus size={12} />} onClick={() => {
-          const id = newId('fan')
-          update((d) => {
-            const t = d.enclosure.wall_thickness_m
-            d.fans.push({ id, name: `Fan ${d.fans.length + 1}`, enabled: true, face: 'left', operating_airflow_m3_s: 2 * CFM_M3S,
-              rated_free_air_flow_m3_s: null, heat_to_air_w: 0, diameter_m: 0.04,
-              position_m: { x: 0, y: (d.enclosure.size_m.y - 2 * t) / 2, z: (d.enclosure.size_m.z - 2 * t) / 2 } })
-          })
-          select({ type: 'fan', id })
-        }} />}>
-        {p.fans.length === 0 && <p className="px-3 pb-2 text-xs text-fg-subtle">Sealed enclosure: natural convection and radiation only.</p>}
-        {p.fans.map((f) => (
-          <Row key={f.id} active={is('fan', f.id)} onClick={() => select({ type: 'fan', id: f.id })} icon={<Icon.Fan size={14} />}
-            label={f.name + (f.enabled ? '' : ' (off)')} meta={`${fmt(f.operating_airflow_m3_s * 3600, 2)} m³/h`} />
+      <Group title={`Heat sinks · ${p.heat_sinks.length}`}
+        action={<Button size="sm" variant="ghost" aria-label="Add heat sink" icon={<Icon.Plus size={12} />} onClick={() => addHeatSink()} />}>
+        {p.heat_sinks.length === 0 && <p className="px-3 pb-2 text-xs text-fg-subtle">No heat sinks. Add one to a component or an outer wall.</p>}
+        {p.heat_sinks.map((h) => {
+          const r = res?.heat_sinks?.find((x) => x.id === h.id)
+          return (
+            <Row key={h.id} active={is('heatsink', h.id)} onClick={() => select({ type: 'heatsink', id: h.id })} icon={<Icon.Sink size={14} />}
+              label={h.name} meta={r && !stale ? `${fmt(r.base_temperature_k - C0, 1)} °C` : h.mount.startsWith('wall:') ? `${h.mount.slice(5)} wall` : `${h.fin_count} fins`} />
+          )
+        })}
+      </Group>
+      <Group title={`Airflow · ${p.fans.length + p.vents.length}`}
+        action={<div className="flex">
+          <Button size="sm" variant="ghost" aria-label="Add vent opening" title="Add vent opening" icon={<Icon.Vent size={12} />} onClick={() => addVent(p.vents.length ? 'right' : 'left')} />
+          <Button size="sm" variant="ghost" aria-label="Add fan" title="Add fan" icon={<Icon.Plus size={12} />} onClick={() => addFan()} />
+        </div>}>
+        {p.fans.length === 0 && p.vents.length === 0 && <p className="px-3 pb-2 text-xs text-fg-subtle">Sealed enclosure: natural convection and radiation only.</p>}
+        {p.fans.map((f) => {
+          const op = res?.airflow && 'fans' in res.airflow ? res.airflow.fans.find((x) => x.id === f.id) : undefined
+          const flow = f.airflow_mode === 'curve' ? (op && !stale ? op.flow_m3_s : null) : f.operating_airflow_m3_s
+          return (
+            <Row key={f.id} active={is('fan', f.id)} onClick={() => select({ type: 'fan', id: f.id })} icon={<Icon.Fan size={14} />}
+              label={f.name + (f.enabled ? '' : ' (off)')} meta={flow === null ? 'fan curve' : `${fmt(flow / CFM_M3S, 2)} CFM`} />
+          )
+        })}
+        {p.vents.map((v) => (
+          <Row key={v.id} active={is('vent', v.id)} onClick={() => select({ type: 'vent', id: v.id })} icon={<Icon.Vent size={14} />}
+            label={v.name} meta={`${v.face} · ${fmt(ventEffectiveArea(v) * 1e6, 0)} mm²`} />
         ))}
       </Group>
     </div>
   )
+}
+
+export function addFan() {
+  const { update, select } = useWS.getState()
+  const id = newId('fan')
+  update((d) => {
+    const t = d.enclosure.wall_thickness_m
+    d.fans.push({ id, name: `Fan ${d.fans.length + 1}`, enabled: true, face: 'left', airflow_mode: 'manual', operating_airflow_m3_s: 2 * CFM_M3S,
+      curve: [], curve_density_kg_m3: 1.2, rated_free_air_flow_m3_s: null, heat_to_air_w: 0, diameter_m: 0.04,
+      position_m: { x: 0, y: (d.enclosure.size_m.y - 2 * t) / 2, z: (d.enclosure.size_m.z - 2 * t) / 2 } })
+  })
+  select({ type: 'fan', id })
 }
 
 // ---------------------------------------------------------------------------------------
@@ -122,7 +148,7 @@ const TEMPLATES: Template[] = [
   { kind: 'transistor', name: 'Power transistor', size_mm: [10, 4.5, 15], power: 5, material: 'mold-compound', rjc: 1.5, limit_c: 150, basis: 'junction', onBoard: false, note: 'TO-220-like body' },
   { kind: 'battery', name: 'Battery cell', size_mm: [60, 20, 40], power: 1.5, material: 'li-ion-effective', rjc: null, limit_c: 60, basis: 'case', onBoard: false, note: 'Prismatic, lumped' },
   { kind: 'pcb', name: 'Circuit board', size_mm: [150, 100, 1.6], power: 0, material: 'pcb-effective', rjc: null, limit_c: 105, basis: 'case', onBoard: false, note: 'Effective k, copper planes' },
-  { kind: 'heatsink', name: 'Heat sink block', size_mm: [40, 40, 15], power: 0, material: 'al-6061-t6', rjc: null, limit_c: null, basis: 'case', onBoard: false, note: 'Lumped solid block' },
+  { kind: 'heatsink', name: 'Solid block (lumped)', size_mm: [40, 40, 15], power: 0, material: 'al-6061-t6', rjc: null, limit_c: null, basis: 'case', onBoard: false, note: 'No fins; for fins use Cooling below' },
   { kind: 'generic', name: 'Generic block', size_mm: [20, 20, 10], power: 1, material: 'al-6061-t6', rjc: null, limit_c: null, basis: 'case', onBoard: false, note: 'Any heat source' },
 ]
 
@@ -191,6 +217,25 @@ function Library({ onAdded }: { onAdded: () => void }) {
             </li>
           )
         })}
+      </ul>
+      <div className="micro px-1 pb-1 pt-4">Cooling</div>
+      <ul className="space-y-px">
+        {([
+          [Icon.Sink, 'Plate-fin heat sink', 'On the selected or hottest component', () => addHeatSink()],
+          [Icon.Fan, 'Fan', 'Fixed flow or datasheet fan curve', () => addFan()],
+          [Icon.Vent, 'Vent opening', 'Grille in a wall; sets the flow path', () => addVent(useWS.getState().project!.vents.length ? 'right' : 'left')],
+        ] as const).map(([Ico, name, note, run]) => (
+          <li key={name}>
+            <button onClick={() => { run(); onAdded() }} className="group flex w-full items-center gap-2.5 rounded-xs px-2 py-1.5 text-left hover:bg-panel-2 active:bg-raised">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xs border border-line bg-panel-2 text-fg-muted group-hover:text-fg"><Ico size={16} /></span>
+              <span className="min-w-0 flex-1">
+                <span className="block text-sm text-fg">{name}</span>
+                <span className="block truncate text-xs text-fg-subtle">{note}</span>
+              </span>
+              <Icon.Plus size={14} />
+            </button>
+          </li>
+        ))}
       </ul>
     </div>
   )

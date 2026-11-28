@@ -1,5 +1,5 @@
 import type { Material, Project, ProjectSummary } from '../types/project'
-import type { Run, RunSummary } from '../types/results'
+import type { AirflowAnalysis, Run, RunSummary } from '../types/results'
 
 export class ApiError extends Error {
   status: number
@@ -38,7 +38,7 @@ export const api = {
   materials: () => req<Material[]>('GET', '/api/materials'),
   listProjects: (includeArchived = false, q = '') =>
     req<ProjectSummary[]>('GET', `/api/projects?include_archived=${includeArchived}${q ? `&q=${encodeURIComponent(q)}` : ''}`),
-  createProject: (name: string, template: 'blank' | 'demo') => req<Project>('POST', '/api/projects', { name, template }),
+  createProject: (name: string, template: 'blank' | 'demo' | 'demo_advanced') => req<Project>('POST', '/api/projects', { name, template }),
   getProject: (id: string) => req<Project>('GET', `/api/projects/${id}`),
   saveProject: (p: Project) => req<{ updated_at: string; input_hash: string }>('PUT', `/api/projects/${p.id}`, p),
   patchProject: (id: string, patch: { name?: string; archived?: boolean; description?: string }) =>
@@ -47,6 +47,7 @@ export const api = {
   listRuns: (id: string) => req<RunSummary[]>('GET', `/api/projects/${id}/runs`),
   getRun: (id: string, runId: string) => req<Run>('GET', `/api/projects/${id}/runs/${runId}`),
   createRun: (id: string, type: 'steady' | 'transient') => req<Run>('POST', `/api/projects/${id}/runs`, { type }),
+  airflow: (p: Project) => req<AirflowAnalysis>('POST', '/api/airflow', p),
   reportUrl: (id: string, runId: string, transientId?: string) =>
     `/api/projects/${id}/runs/${runId}/report${transientId ? `?transient=${transientId}` : ''}`,
 }

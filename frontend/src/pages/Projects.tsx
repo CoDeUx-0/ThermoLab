@@ -64,17 +64,17 @@ export function Projects() {
   const [error, setError] = useState<string | null>(null)
   const [q, setQ] = useState('')
   const [archived, setArchived] = useState(false)
-  const [creating, setCreating] = useState<null | 'blank' | 'demo'>(null)
+  const [creating, setCreating] = useState<null | 'blank' | 'demo' | 'demo_advanced'>(null)
 
   const load = useCallback(async () => {
     try { setList(await api.listProjects(archived, q)); setError(null) } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
   }, [archived, q])
   useEffect(() => { const h = setTimeout(load, q ? 200 : 0); return () => clearTimeout(h) }, [load, q])
 
-  const create = async (template: 'blank' | 'demo') => {
+  const create = async (template: 'blank' | 'demo' | 'demo_advanced') => {
     setCreating(template)
     try {
-      const p = await api.createProject(template === 'demo' ? 'Untitled enclosure' : 'Untitled enclosure', template)
+      const p = await api.createProject('Untitled enclosure', template)
       location.hash = `#/p/${p.id}`
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) } finally { setCreating(null) }
   }
@@ -95,7 +95,10 @@ export function Projects() {
                 className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-fg-subtle" style={{ outline: 'none' }} />
             </label>
             <Toggle label="Show archived" checked={archived} onChange={setArchived} />
-            <Button icon={<Icon.Box size={13} />} loading={creating === 'demo'} onClick={() => create('demo')}>New from demo</Button>
+            <Button icon={<Icon.Box size={13} />} loading={creating === 'demo'} disabled={!!creating} onClick={() => create('demo')}
+              title="Aluminium box with a CPU, regulator, power transistor and a fixed-flow fan">Basic demo</Button>
+            <Button icon={<Icon.Sink size={13} />} loading={creating === 'demo_advanced'} disabled={!!creating} onClick={() => create('demo_advanced')}
+              title="Vented enclosure with a fan curve, CPU and wall heat sinks, and a fan-failure transient">Cooling demo</Button>
             <Button variant="primary" icon={<Icon.Plus size={13} />} loading={creating === 'blank'} onClick={() => create('blank')}>New project</Button>
           </div>
           {error && <p role="alert" className="mb-4 flex items-center gap-2 rounded-xs border border-[#4a2326] bg-[#24171a] px-3 py-2 text-sm text-danger"><Icon.Error size={14} />{error}</p>}
@@ -104,10 +107,11 @@ export function Projects() {
             <div className="rounded-sm border border-dashed border-line-strong">
               <Empty title={q ? `No projects match “${q}”` : 'No projects yet'}>
                 {!q && <>
-                  <p className="mb-3">Start from the demonstration enclosure — an aluminium box with a CPU, regulator, power transistor and fan — or from an empty enclosure.</p>
-                  <div className="flex justify-center gap-2">
-                    <Button variant="primary" loading={creating === 'demo'} onClick={() => create('demo')}>Open demonstration project</Button>
-                    <Button loading={creating === 'blank'} onClick={() => create('blank')}>Empty enclosure</Button>
+                  <p className="mb-3">Start from a demonstration enclosure (an aluminium box with a CPU, regulator, power transistor and fan; or the cooling demo with vents, a fan curve and heat sinks) or from an empty enclosure. Demo inputs are illustrative.</p>
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <Button variant="primary" loading={creating === 'demo'} disabled={!!creating} onClick={() => create('demo')}>Open basic demo</Button>
+                    <Button loading={creating === 'demo_advanced'} disabled={!!creating} onClick={() => create('demo_advanced')}>Open cooling demo</Button>
+                    <Button variant="ghost" loading={creating === 'blank'} disabled={!!creating} onClick={() => create('blank')}>Empty enclosure</Button>
                   </div>
                 </>}
               </Empty>

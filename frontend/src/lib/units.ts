@@ -33,6 +33,10 @@ export const U = {
   kWmK: lin('W/m·K', 1),
   kgm3: lin('kg/m³', 1),
   JkgK: lin('J/kg·K', 1),
+  Pa: lin('Pa', 1),
+  cfm: lin('CFM', 0.000471947),
+  Kflow: lin('Pa·s²/m⁶', 1),
+  pct: lin('%', 0.01),
 }
 
 export const CFM_M3S = 0.000471947

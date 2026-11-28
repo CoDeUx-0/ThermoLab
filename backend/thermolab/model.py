@@ -1,4 +1,5 @@
-"""ThermoLab project document — versioned data contract (schema_version = 1).
+"""ThermoLab project document — versioned data contract (schema_version = 2; version-1 documents are
+upgraded on load: every field added in version 2 is optional with a neutral default).
 
 Conventions
 - All quantities SI: metres, kelvin, watts, kg, J, seconds, m^3/s.
@@ -9,6 +10,7 @@ Conventions
     "component:<id>"  component body (case) node
     "air"             internal air node
     "wall:<face>"     inner surface of an enclosure face
+    "heatsink:<id>"   heat-sink base node
 """
 
 from __future__ import annotations
@@ -17,9 +19,9 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 FaceName = Literal["left", "right", "front", "back", "bottom", "top"]
 FACES: tuple[FaceName, ...] = ("left", "right", "front", "back", "bottom", "top")
@@ -89,12 +91,22 @@ class Environment(_Base):
     radiation_enabled: bool = True
 
 
+class FanCurvePoint(_Base):
+    flow_m3_s: float
+    pressure_pa: float  # static pressure
+
+
 class Fan(_Base):
     id: str
     name: str
     enabled: bool = True
     face: FaceName = "left"  # inlet face; defines the internal flow axis
-    operating_airflow_m3_s: float  # installed operating-point flow (user estimate)
+    # manual: operating_airflow_m3_s is the user's installed-flow estimate.
+    # curve:  the operating point is computed from the fan curve and the flow-path resistance.
+    airflow_mode: Literal["manual", "curve"] = "manual"
+    operating_airflow_m3_s: float = 0.0
+    curve: list[FanCurvePoint] = Field(default_factory=list)
+    curve_density_kg_m3: float = 1.2  # density at which the datasheet curve was measured (standard air)
     rated_free_air_flow_m3_s: float | None = None  # datasheet, informational only
     heat_to_air_w: float = 0.0  # fan motor dissipation entering the internal air
     position_m: Vec3 | None = None  # drawing only
@@ -117,6 +129,52 @@ class Component(_Base):
     limit_basis: Literal["case", "junction"] = "case"
 
 
+class Vent(_Base):
+    """Opening in an enclosure face. In-plane spans: width along the first in-plane axis
+    (y for left/right, x otherwise) and height along the second (z for side faces, y for top/bottom)."""
+    id: str
+    name: str
+    face: FaceName
+    center_m: Vec3 | None = None  # centre in cavity coordinates (normal coordinate ignored); None -> face centre
+    width_m: float
+    height_m: float
+    free_area_ratio: float = 1.0  # open fraction (perforated grille ~0.3-0.6; plain opening 1.0)
+    discharge_coefficient: float = 0.61  # sharp-edged orifice
+
+
+class AirflowConfig(_Base):
+    additional_resistance_pa_s2_m6: float = 0.0  # K in dp = K Q^2 (filters, internal obstructions)
+    stack_ventilation: bool = True  # buoyancy-driven flow through vents when no fan moves air
+
+
+class HeatSinkInterface(_Base):
+    material_id: str | None = None  # thermal interface material (pad / grease); None -> no layer
+    thickness_m: float = 0.0
+    contact_resistance_m2k_w: float = 0.0
+
+
+class HeatSink(_Base):
+    """Plate-fin heat sink. ``mount``: "component:<id>" (base centred on the component's top face,
+    fins up into the internal air) or "wall:<face>" (on the outer surface, fins out into ambient)."""
+    id: str
+    name: str
+    mount: str
+    material_id: str
+    length_m: float  # along the fins / channels
+    width_m: float  # across the fins
+    base_thickness_m: float
+    fin_count: int
+    fin_height_m: float
+    fin_thickness_m: float
+    fin_direction: Literal["x", "y", "z"] = "x"  # axis along which the channels run
+    center_m: Vec3 | None = None  # wall mount: base centre (normal coordinate ignored); None -> face centre
+    interface: HeatSinkInterface = Field(default_factory=HeatSinkInterface)
+    emissivity: float | None = None  # external radiation (wall mount); None -> material value
+    flow: Literal["auto", "manual"] = "auto"
+    approach_velocity_m_s: float | None = None  # manual: approach velocity along the channels
+    ducted: bool = False  # all approach flow is forced through the channels (no bypass)
+
+
 class Layer(_Base):
     material_id: str
     thickness_m: float
@@ -135,7 +193,14 @@ class LayersModel(_Base):
     contact_resistance_m2k_w: float = 0.0  # total areal contact resistance added in series
 
 
-ConnectionModel = Annotated[ResistanceModel | LayersModel, Field(discriminator="type")]
+class HeatPipeModel(_Base):
+    type: Literal["heat_pipe"] = "heat_pipe"
+    resistance_k_w: float  # vendor end-to-end resistance at the operating orientation
+    max_heat_w: float | None = None  # vendor transport limit Q_max at the operating orientation
+    note: str = ""
+
+
+ConnectionModel = Annotated[ResistanceModel | LayersModel | HeatPipeModel, Field(discriminator="type")]
 
 
 class Connection(_Base):
@@ -172,7 +237,7 @@ class TransientConfig(_Base):
 
 
 class Project(_Base):
-    schema_version: Literal[1] = SCHEMA_VERSION
+    schema_version: Literal[1, 2] = SCHEMA_VERSION
     id: str = Field(default_factory=lambda: new_id("prj"))
     name: str
     description: str = ""
@@ -185,6 +250,14 @@ class Project(_Base):
     components: list[Component] = Field(default_factory=list)
     connections: list[Connection] = Field(default_factory=list)
     fans: list[Fan] = Field(default_factory=list)
+    vents: list[Vent] = Field(default_factory=list)
+    heat_sinks: list[HeatSink] = Field(default_factory=list)
+    airflow: AirflowConfig = Field(default_factory=AirflowConfig)
     custom_materials: list[Material] = Field(default_factory=list)
     solver: SolverConfig = Field(default_factory=SolverConfig)
     transient: TransientConfig = Field(default_factory=TransientConfig)
+
+    @field_validator("schema_version", mode="after")
+    @classmethod
+    def _upgrade(cls, v: int) -> int:
+        return SCHEMA_VERSION  # v1 -> v2 is purely additive

@@ -39,13 +39,14 @@ export function niceTicks(lo: number, hi: number, n = 5): number[] {
 
 /**
  * Colour-scale range shared by every canvas view: ambient, component bodies and the
- * inner and inner and outer surface of each enclosure face (so 2D and 3D legends always agree).
+ * inner and outer surface of each enclosure face, and heat-sink bases (so 2D and 3D legends always agree).
  */
 export function thermalRange(r: SteadyResult | null): { lo: number; hi: number } | null {
   if (!r || r.status !== 'converged' || !r.components.length) return null
   const ts = [
     ...r.components.map((c) => c.case_temperature_k),
     ...r.nodes.filter((n) => /^wall:\w+:(in|out)$/.test(n.id)).map((n) => n.temperature_k),
+    ...(r.heat_sinks ?? []).map((h) => h.base_temperature_k),
   ]
   const lo = Math.min(...ts, r.summary.ambient_temperature_k)
   let hi = Math.max(...ts)

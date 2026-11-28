@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from 'react'
 import { useStale, useWS } from '../store/workspace'
 import { C0, degC, fmt, fmtDuration, fmtSig } from '../lib/units'
 import { CanvasHost } from './CanvasHost'
+import { AirflowChart } from './CoolingInspectors'
 import { ChartFrame, HBarChart, LegendItem, LineChart, SERIES_COLORS } from './charts'
 import { Button, Empty, Icon, Select, StatusChip } from './ui'
 import type { Project } from '../types/project'
-import type { Run, SteadyResult } from '../types/results'
+import type { AirflowResult, Run, SteadyResult } from '../types/results'
 
 export function AnalyzeView() {
   const steady = useWS((s) => s.steady)
@@ -33,6 +34,8 @@ export function AnalyzeView() {
         <div className="min-h-0 space-y-3 p-3 @4xl:overflow-y-auto">
           <ComponentTemps r={r} />
           <HeatRemoval r={r} />
+          <HeatSinks r={r} />
+          <Airflow r={r} />
           <Compare />
           <TransientPanel />
           <Assumptions r={r} />
@@ -137,7 +140,7 @@ function diffProjects(a: Project, b: Project): { path: string; from: string; to:
   const skip = new Set(['id', 'name', 'description', 'created_at', 'updated_at', 'archived', 'illustrative'])
   const label = (path: string[]): string => {
     const [head, idx, ...rest] = path
-    if ((head === 'components' || head === 'connections' || head === 'fans') && idx !== undefined) {
+    if ((head === 'components' || head === 'connections' || head === 'fans' || head === 'vents' || head === 'heat_sinks') && idx !== undefined) {
       const arr = (b as unknown as Record<string, { name: string }[]>)[head] ?? []
       const nm = arr[Number(idx)]?.name ?? `${head}[${idx}]`
       return `${nm} › ${rest.join('.')}`
@@ -252,6 +255,70 @@ function TransientPanel() {
             <td className="border-b border-line px-2 py-1 text-right">{thr ? (s.time_to_threshold_s === null ? 'not reached' : fmtDuration(s.time_to_threshold_s)) : '—'}</td></tr>))}
         </tbody>
       </table>
+    </ChartFrame>
+  )
+}
+
+function HeatSinks({ r }: { r: SteadyResult }) {
+  const select = useWS((s) => s.select)
+  const sinks = r.heat_sinks ?? []
+  if (!sinks.length) return null
+  return (
+    <ChartFrame title="Heat sinks" subtitle="Base temperature, fin-channel h and the resistance chain from source to air"
+      table={{ headers: ['Heat sink', 'Base (°C)', 'Heat (W)', 'h (W/m²K)', 'Regime', 'η_f', 'η_o', 'Gap (mm)', 'Opt. gap (mm)', 'R contact', 'R TIM', 'R base', 'R spread', 'R conv (K/W)'],
+        rows: sinks.map((h) => [h.name, degC(h.base_temperature_k, 2), fmt(h.heat_w, 3), fmtSig(h.h_w_m2k, 3), h.regime ?? '—', fmt(h.fin_efficiency, 3), fmt(h.overall_efficiency, 3),
+          fmt(h.fin_spacing_m * 1e3, 2), h.optimum_spacing_m ? fmt(h.optimum_spacing_m * 1e3, 2) : '—', fmtSig(h.R_contact_k_w), fmtSig(h.R_tim_k_w), fmtSig(h.R_base_k_w), fmtSig(h.R_spreading_k_w), fmtSig(h.R_convection_k_w)]) }}>
+      <ul className="divide-y divide-line">
+        {sinks.map((h) => {
+          const parts: [string, number, string][] = [['Contact', h.R_contact_k_w, 'var(--color-fg-subtle)'], ['Interface', h.R_tim_k_w, 'var(--color-info)'],
+            ['Base', h.R_base_k_w, 'var(--color-ok)'], ['Spreading', h.R_spreading_k_w, 'var(--color-warn)'], ['Convection', h.R_convection_k_w ?? 0, 'var(--color-accent)']]
+          const tot = parts.reduce((a, p) => a + Math.max(0, p[1]), 0) || 1
+          return (
+            <li key={h.id} className="py-2 first:pt-0 last:pb-0">
+              <button onClick={() => select({ type: 'heatsink', id: h.id })} className="w-full rounded-xs text-left hover:bg-panel-2">
+                <div className="flex items-baseline gap-3 text-xs">
+                  <span className="font-medium text-fg">{h.name}</span>
+                  <span className="tabular-nums text-fg">{degC(h.base_temperature_k)} °C base</span>
+                  <span className="tabular-nums text-fg-muted">{fmt(h.heat_w, 2)} W · h {fmtSig(h.h_w_m2k, 3)} W/m²K · η_o {fmt(h.overall_efficiency, 2)}</span>
+                  {!h.within_validity_range && <span className="ml-auto flex items-center gap-1 text-warn"><Icon.Warn size={11} />outside validated range</span>}
+                </div>
+                <div className="mt-1.5 flex h-2 overflow-hidden rounded-full bg-panel-2" role="img"
+                  aria-label={`Resistance chain: ${parts.map(([k, v]) => `${k} ${fmtSig(v, 3)} K/W`).join(', ')}`}>
+                  {parts.map(([k, v, c]) => <div key={k} style={{ width: `${(100 * Math.max(0, v)) / tot}%`, background: c }} />)}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-x-3 text-[11px] text-fg-muted">
+                  {parts.map(([k, v, c]) => <span key={k} className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full" style={{ background: c }} />{k} {fmtSig(v, 2)}</span>)}
+                  <span className="text-fg-subtle">K/W · {h.regime}</span>
+                </div>
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </ChartFrame>
+  )
+}
+
+function Airflow({ r }: { r: SteadyResult }) {
+  const a = r.airflow && 'status' in r.airflow && r.airflow.status === 'ok' ? (r.airflow as AirflowResult) : null
+  if (!a) return null
+  const curve = a.fans.some((f) => f.mode === 'curve')
+  const stackOn = a.stack_flow_m3_s !== undefined && (a.stack_flow_m3_s ?? 0) > 0
+  if (!curve && !stackOn && !a.flow_path_defined) return null
+  return (
+    <ChartFrame title="Airflow" subtitle={curve ? 'Fan operating point = intersection of the fan and system curves (steady fan set)' : 'Flow path and ventilation'}
+      table={{ headers: ['Fan', 'Mode', 'Enabled', 'Flow (CFM)', 'Free air (CFM)', 'Share (%)'],
+        rows: a.fans.map((f) => [f.name, f.mode, f.enabled ? 'yes' : 'no', fmt(f.flow_m3_s / 4.71947e-4, 2), f.free_air_flow_m3_s ? fmt(f.free_air_flow_m3_s / 4.71947e-4, 2) : '—',
+          f.free_air_flow_m3_s ? fmt((100 * f.flow_m3_s) / f.free_air_flow_m3_s, 0) : '—']) }}>
+      {curve && <AirflowChart a={a} />}
+      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs @xl:grid-cols-4">
+        {[['Fan airflow', `${fmt(a.total_flow_m3_s * 3600, 1)} m³/h`], ['Static pressure', `${fmt(a.operating_pressure_pa, 1)} Pa`],
+          ['Vent Cd·φ·A', `${fmt(a.vent_effective_area_m2 * 1e6, 0)} mm²`], ['Heat removed by fans', a.fan_ventilation_heat_w !== undefined ? `${fmt(a.fan_ventilation_heat_w, 2)} W` : '—'],
+          ...(a.stack_flow_m3_s !== undefined ? (a.total_flow_m3_s > 0 ? [['Stack ventilation', 'inactive while fans run']]
+            : [['Stack airflow', `${fmt((a.stack_flow_m3_s ?? 0) * 3600, 2)} m³/h`], ['Heat removed by stack', `${fmt(a.stack_heat_w ?? 0, 2)} W`]]) : [])].map(([k, v]) => (
+          <div key={k}><dt className="text-fg-muted">{k}</dt><dd className="tabular-nums text-fg">{v}</dd></div>
+        ))}
+      </dl>
     </ChartFrame>
   )
 }

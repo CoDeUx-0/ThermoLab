@@ -1,7 +1,8 @@
 import { useMaterials, useStale, useWS, newId } from '../store/workspace'
-import { FACES, type Component, type ComponentKind, type Connection, type FaceName, type Fan, type Material, type Project } from '../types/project'
-import { C0, CFM_M3S, U, degC, fmt, fmtSig } from '../lib/units'
+import { FACES, type Component, type ComponentKind, type Connection, type FaceName, type Material, type Project } from '../types/project'
+import { C0, U, degC, fmt, fmtSig } from '../lib/units'
 import { Button, Empty, Grid, Icon, Kbd, NumberField, PanelHeader, ReadOnly, Section, Select, StatusChip, TextField, Toggle } from './ui'
+import { AirflowPathSection, FanInspector, HeatSinkInspector, VentInspector, addHeatSink } from './CoolingInspectors'
 
 const KINDS: { value: ComponentKind; label: string }[] = [
   { value: 'cpu', label: 'CPU' }, { value: 'gpu', label: 'GPU' }, { value: 'vrm', label: 'Voltage regulator' },
@@ -17,6 +18,7 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
 export function nodeRefOptions(p: Project) {
   return [
     ...p.components.map((c) => ({ value: `component:${c.id}`, label: c.name, group: 'Components' })),
+    ...p.heat_sinks.map((h) => ({ value: `heatsink:${h.id}`, label: `${h.name} (base)`, group: 'Heat sinks' })),
     { value: 'air', label: 'Internal air', group: 'Enclosure' },
     ...FACES.map((f) => ({ value: `wall:${f}`, label: `Wall · ${f} (inner surface)`, group: 'Enclosure' })),
   ]
@@ -25,6 +27,7 @@ export function nodeRefOptions(p: Project) {
 export function refLabel(p: Project, ref: string): string {
   if (ref === 'air') return 'Internal air'
   if (ref.startsWith('wall:')) return `Wall ${ref.slice(5)}`
+  if (ref.startsWith('heatsink:')) return p.heat_sinks.find((h) => `heatsink:${h.id}` === ref)?.name ?? ref
   return p.components.find((c) => `component:${c.id}` === ref)?.name ?? ref
 }
 
@@ -44,6 +47,12 @@ export function Inspector() {
   } else if (sel.type === 'fan') {
     const f = project.fans.find((x) => x.id === sel.id)
     title = 'Fan'; body = f ? <FanInspector fan={f} /> : <Empty title="Fan no longer exists" />
+  } else if (sel.type === 'vent') {
+    const v = project.vents.find((x) => x.id === sel.id)
+    title = 'Vent opening'; body = v ? <VentInspector vent={v} /> : <Empty title="Vent no longer exists" />
+  } else if (sel.type === 'heatsink') {
+    const h = project.heat_sinks.find((x) => x.id === sel.id)
+    title = 'Heat sink'; body = h ? <HeatSinkInspector hs={h} /> : <Empty title="Heat sink no longer exists" />
   } else if (sel.type === 'material') { title = 'Material'; body = <MaterialInspector id={sel.id} /> }
   else body = <NothingSelected />
   return (
@@ -62,6 +71,7 @@ function NothingSelected() {
       <Section title="Project">
         <ReadOnly label="Components" value={String(p.components.length)} />
         <ReadOnly label="Thermal connections" value={String(p.connections.length)} />
+        <ReadOnly label="Heat sinks · vents · fans" value={`${p.heat_sinks.length} · ${p.vents.length} · ${p.fans.length}`} />
         <ReadOnly label="Total heat input" value={fmt(total, 2)} unit="W" />
         <ReadOnly label="Ambient" value={degC(p.environment.ambient_temperature_k)} unit="°C" />
       </Section>
@@ -179,8 +189,9 @@ export function EnvironmentInspector() {
       </Section>
       <Section title="Internal convection">
         <ConvectionMode which="internal_convection" />
-        <p className="text-xs text-fg-subtle">With active fans, internal velocity is estimated as airflow ÷ cavity cross-section and combined with natural convection.</p>
+        <p className="text-xs text-fg-subtle">With active fans, internal velocity is estimated as airflow ÷ free cavity cross-section and combined with natural convection.</p>
       </Section>
+      <AirflowPathSection />
     </div>
   )
 }
@@ -283,8 +294,31 @@ function ComponentInspector({ c }: { c: Component }) {
           </div>
         </Section>
       )}
+      <SinksOn c={c} />
       <ConnectionsOf ref_={`component:${c.id}`} />
     </div>
+  )
+}
+
+function SinksOn({ c }: { c: Component }) {
+  const sinks = useWS((s) => s.project!.heat_sinks.filter((h) => h.mount === `component:${c.id}`))
+  const select = useWS((s) => s.select)
+  if (c.kind === 'pcb') return null
+  return (
+    <Section title="Heat sink" actions={sinks.length === 0 ? <Button size="sm" variant="ghost" icon={<Icon.Plus size={12} />} onClick={() => addHeatSink()}>Add</Button> : undefined}>
+      {sinks.length === 0 ? <p className="text-xs text-fg-subtle">None. A plate-fin sink on the top face adds a fin-array convection path.</p> : (
+        <ul className="space-y-1">
+          {sinks.map((h) => (
+            <li key={h.id}>
+              <button onClick={() => select({ type: 'heatsink', id: h.id })} className="flex w-full items-center gap-2 rounded-xs px-1.5 py-1 text-left text-xs hover:bg-panel-2">
+                <Icon.Sink size={12} /><span className="truncate">{h.name}</span>
+                <span className="ml-auto text-fg-subtle">{h.fin_count} fins · {fmt(h.fin_height_m * 1e3, 0)} mm</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Section>
   )
 }
 
@@ -338,7 +372,7 @@ function ConnectionInspector({ cn }: { cn: Connection }) {
   const opts = nodeRefOptions(p)
   const m = cn.model
   const edge = steady?.result.status === 'converged' ? steady.result.edges.find((e) => e.id === `conn:${cn.id}`) : undefined
-  const estR = m.type === 'resistance' ? m.resistance_k_w
+  const estR = m.type === 'resistance' || m.type === 'heat_pipe' ? m.resistance_k_w
     : m.layers.reduce((a, l) => { const mm = mats.find((x) => x.id === l.material_id); return a + (mm ? l.thickness_m / (mm.conductivity_w_mk * m.area_m2) : NaN) }, m.contact_resistance_m2k_w / m.area_m2)
 
   return (
@@ -352,12 +386,27 @@ function ConnectionInspector({ cn }: { cn: Connection }) {
       </Section>
       <Section title="Model">
         <Select label="Type" value={m.type}
-          options={[{ value: 'resistance', label: 'Known thermal resistance' }, { value: 'layers', label: 'Conduction layers (series) + contact' }]}
+          options={[{ value: 'resistance', label: 'Known thermal resistance' }, { value: 'layers', label: 'Conduction layers (series) + contact' },
+            { value: 'heat_pipe', label: 'Heat pipe (vendor R + transport limit)' }]}
           onChange={(v) => set((x) => {
-            x.model = v === 'resistance' ? { type: 'resistance', resistance_k_w: Number.isFinite(estR) && estR > 0 ? +estR.toPrecision(4) : 1, note: '' }
-              : { type: 'layers', area_m2: 1e-4, layers: [{ material_id: 'tim-pad', thickness_m: 5e-4 }], contact_resistance_m2k_w: 0 }
+            const r = Number.isFinite(estR) && estR > 0 ? +estR.toPrecision(4) : 1
+            x.model = v === 'resistance' ? { type: 'resistance', resistance_k_w: r, note: '' }
+              : v === 'heat_pipe' ? { type: 'heat_pipe', resistance_k_w: m.type === 'heat_pipe' ? m.resistance_k_w : 0.5, max_heat_w: null, note: '' }
+                : { type: 'layers', area_m2: 1e-4, layers: [{ material_id: 'tim-pad', thickness_m: 5e-4 }], contact_resistance_m2k_w: 0 }
           })} />
-        {m.type === 'resistance' ? (
+        {m.type === 'heat_pipe' ? (
+          <>
+            <NumberField label="End-to-end resistance R" unit={U.KperW} value={m.resistance_k_w} min={0} minExclusive digits={4}
+              hint="Vendor value for the pipe incl. evaporator and condenser interfaces, at the intended orientation."
+              onCommit={(v) => set((x) => { if (x.model.type === 'heat_pipe') x.model.resistance_k_w = v! })} />
+            <NumberField label="Transport limit Q_max" unit={U.W} value={m.max_heat_w} min={0} minExclusive digits={2} allowEmpty placeholder="not given"
+              hint="Above Q_max the pipe dries out and R rises sharply; results beyond it are flagged invalid."
+              onCommit={(v) => set((x) => { if (x.model.type === 'heat_pipe') x.model.max_heat_w = v })} />
+            {m.max_heat_w === null && <p className="flex gap-1.5 text-xs text-warn"><span className="mt-px shrink-0"><Icon.Warn size={12} /></span>Without Q_max, dry-out cannot be checked.</p>}
+            <p className="text-xs text-fg-subtle">Modelled as a constant resistance: the pipe's temperature and orientation dependence are not modelled.</p>
+            <TextField label="Source / note" value={m.note || '—'} onCommit={(v) => set((x) => { if (x.model.type === 'heat_pipe') x.model.note = v })} />
+          </>
+        ) : m.type === 'resistance' ? (
           <>
             <NumberField label="Resistance R" unit={U.KperW} value={m.resistance_k_w} min={0} minExclusive digits={4}
               hint="Zero resistance is not allowed: it would force equal temperatures."
@@ -392,43 +441,12 @@ function ConnectionInspector({ cn }: { cn: Connection }) {
           <ReadOnly label="Resistance (solved state)" value={fmtSig(edge.resistance_k_w, 4)} unit="K/W" />
           <ReadOnly label={`Heat flow ${refLabel(p, cn.a)} → ${refLabel(p, cn.b)}`} value={fmt(edge.heat_flow_w, 3)} unit="W" />
           <ReadOnly label="Temperature difference" value={fmt(edge.delta_t_k, 2)} unit="K" />
+          {m.type === 'heat_pipe' && m.max_heat_w !== null && (
+            <ReadOnly label="Share of transport limit" value={fmt((100 * Math.abs(edge.heat_flow_w)) / m.max_heat_w, 0)} unit="%"
+              tone={Math.abs(edge.heat_flow_w) > m.max_heat_w ? 'danger' : Math.abs(edge.heat_flow_w) > 0.8 * m.max_heat_w ? 'warn' : 'ok'} />
+          )}
         </Section>
       )}
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------------------
-function FanInspector({ fan }: { fan: Fan }) {
-  const update = useWS((s) => s.update)
-  const select = useWS((s) => s.select)
-  const set = (fn: (x: Fan) => void) => update((d) => { const x = d.fans.find((k) => k.id === fan.id); if (x) fn(x) })
-  const over = fan.rated_free_air_flow_m3_s !== null && fan.operating_airflow_m3_s > fan.rated_free_air_flow_m3_s
-  return (
-    <div>
-      <Section title="Fan" actions={
-        <Button size="sm" variant="danger" icon={<Icon.Trash size={12} />} onClick={() => { update((d) => { d.fans = d.fans.filter((x) => x.id !== fan.id); Object.keys(d.transient.fan_schedules).forEach((k) => { if (k === fan.id) delete d.transient.fan_schedules[k] }) }); select({ type: 'none' }) }}>Delete</Button>}>
-        <TextField label="Name" value={fan.name} onCommit={(v) => set((x) => { x.name = v })} />
-        <Toggle label="Enabled" checked={fan.enabled} onChange={(v) => set((x) => { x.enabled = v })} />
-        <Select label="Inlet face (defines flow axis)" value={fan.face} options={FACES.map((f) => ({ value: f, label: cap(f) }))}
-          onChange={(v) => set((x) => { x.face = v })} />
-      </Section>
-      <Section title="Airflow">
-        <NumberField label="Installed operating airflow" unit={U.m3h} value={fan.operating_airflow_m3_s} min={0} digits={3} step={0.5}
-          hint={`= ${fmt(fan.operating_airflow_m3_s / CFM_M3S, 2)} CFM. Your estimate at the system operating point.`}
-          onCommit={(v) => set((x) => { x.operating_airflow_m3_s = v! })} />
-        <NumberField label="Rated free-air flow (datasheet)" unit={U.m3h} value={fan.rated_free_air_flow_m3_s} min={0} digits={3} allowEmpty placeholder="unknown"
-          onCommit={(v) => set((x) => { x.rated_free_air_flow_m3_s = v })} />
-        {over && <p role="alert" className="flex gap-1.5 text-xs text-warn"><Icon.Warn size={12} />Operating flow exceeds free-air rating — installed flow is normally lower due to pressure losses.</p>}
-        <p className="text-xs text-fg-subtle">Fan curves and system resistance are not yet modelled; the operating airflow is used directly.</p>
-        <NumberField label="Motor heat into internal air" unit={U.W} value={fan.heat_to_air_w} min={0} digits={3}
-          onCommit={(v) => set((x) => { x.heat_to_air_w = v! })} />
-      </Section>
-      <Section title="Drawing">
-        <NumberField label="Diameter" unit={U.mm} value={fan.diameter_m} min={0} minExclusive digits={1}
-          onCommit={(v) => set((x) => { x.diameter_m = v! })} />
-        <p className="text-xs text-fg-subtle">Fan geometry is used for drawing only; it does not affect the thermal calculation.</p>
-      </Section>
     </div>
   )
 }
@@ -443,7 +461,8 @@ function MaterialInspector({ id }: { id: string }) {
   if (!m) return <Empty title="Material not found" />
   const custom = m.basis === 'user'
   const inUse = [p.enclosure.material_id, ...p.components.map((c) => c.material_id),
-    ...p.connections.flatMap((c) => (c.model.type === 'layers' ? c.model.layers.map((l) => l.material_id) : []))].includes(m.id)
+    ...p.connections.flatMap((c) => (c.model.type === 'layers' ? c.model.layers.map((l) => l.material_id) : [])),
+    ...p.heat_sinks.flatMap((h) => [h.material_id, h.interface.material_id ?? ''])].includes(m.id)
   const set = (fn: (x: Material) => void) => update((d) => { const x = d.custom_materials.find((k) => k.id === id); if (x) fn(x) })
   if (!custom) {
     return (
@@ -488,8 +507,10 @@ function MaterialInspector({ id }: { id: string }) {
 // ---------------------------------------------------------------------------------------
 export function deleteComponent(id: string) {
   useWS.getState().update((d) => {
+    const sinks = new Set(d.heat_sinks.filter((h) => h.mount === `component:${id}`).map((h) => `heatsink:${h.id}`))
     d.components = d.components.filter((c) => c.id !== id)
-    d.connections = d.connections.filter((cn) => cn.a !== `component:${id}` && cn.b !== `component:${id}`)
+    d.heat_sinks = d.heat_sinks.filter((h) => h.mount !== `component:${id}`)
+    d.connections = d.connections.filter((cn) => cn.a !== `component:${id}` && cn.b !== `component:${id}` && !sinks.has(cn.a) && !sinks.has(cn.b))
     delete d.transient.power_schedules[id]
   })
 }

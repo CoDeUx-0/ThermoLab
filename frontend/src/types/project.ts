@@ -1,4 +1,4 @@
-// Mirrors backend/thermolab/model.py (schema_version 1). All values SI.
+// Mirrors backend/thermolab/model.py (schema_version 2). All values SI.
 
 export type FaceName = 'left' | 'right' | 'front' | 'back' | 'bottom' | 'top'
 export const FACES: FaceName[] = ['left', 'right', 'front', 'back', 'bottom', 'top']
@@ -40,12 +40,17 @@ export interface Environment {
   radiation_enabled: boolean
 }
 
+export interface FanCurvePoint { flow_m3_s: number; pressure_pa: number }
+
 export interface Fan {
   id: string
   name: string
   enabled: boolean
   face: FaceName
+  airflow_mode: 'manual' | 'curve'
   operating_airflow_m3_s: number
+  curve: FanCurvePoint[]
+  curve_density_kg_m3: number
   rated_free_air_flow_m3_s: number | null
   heat_to_air_w: number
   position_m: Vec3 | null
@@ -71,6 +76,44 @@ export interface Layer { material_id: string; thickness_m: number }
 export type ConnectionModel =
   | { type: 'resistance'; resistance_k_w: number; note: string }
   | { type: 'layers'; area_m2: number; layers: Layer[]; contact_resistance_m2k_w: number }
+  | { type: 'heat_pipe'; resistance_k_w: number; max_heat_w: number | null; note: string }
+
+/** Opening in a wall. width is along the face's first in-plane axis (y for left/right, x otherwise);
+ *  height along the second (z for side faces, y for top/bottom). centre is in cavity coordinates. */
+export interface Vent {
+  id: string
+  name: string
+  face: FaceName
+  center_m: Vec3 | null
+  width_m: number
+  height_m: number
+  free_area_ratio: number
+  discharge_coefficient: number
+}
+
+export interface AirflowConfig { additional_resistance_pa_s2_m6: number; stack_ventilation: boolean }
+
+export interface HeatSinkInterface { material_id: string | null; thickness_m: number; contact_resistance_m2k_w: number }
+
+export interface HeatSink {
+  id: string
+  name: string
+  mount: string // "component:<id>" | "wall:<face>"
+  material_id: string
+  length_m: number // along the fin channels
+  width_m: number // across the fins
+  base_thickness_m: number
+  fin_count: number
+  fin_height_m: number
+  fin_thickness_m: number
+  fin_direction: 'x' | 'y' | 'z'
+  center_m: Vec3 | null // wall-mounted sinks: centre on the face (cavity coordinates)
+  interface: HeatSinkInterface
+  emissivity: number | null
+  flow: 'auto' | 'manual'
+  approach_velocity_m_s: number | null
+  ducted: boolean
+}
 
 export interface Connection { id: string; name: string; a: string; b: string; model: ConnectionModel }
 
@@ -86,7 +129,7 @@ export interface TransientConfig {
 }
 
 export interface Project {
-  schema_version: 1
+  schema_version: 1 | 2
   id: string
   name: string
   description: string
@@ -99,6 +142,9 @@ export interface Project {
   components: Component[]
   connections: Connection[]
   fans: Fan[]
+  vents: Vent[]
+  heat_sinks: HeatSink[]
+  airflow: AirflowConfig
   custom_materials: Material[]
   solver: SolverConfig
   transient: TransientConfig
