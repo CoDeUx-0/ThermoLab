@@ -1,0 +1,227 @@
+"""ThermoLab HTTP API (FastAPI). Thin layer: validation of the document schema, persistence,
+and dispatch to the engine. No engineering logic lives here."""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+from ..demo import demo_project
+from ..engine.enclosure import validate
+from ..engine.runner import ENGINE_VERSION, input_hash, run_steady, run_transient
+from ..materials import LIBRARY
+from ..model import Enclosure, Environment, Project, Vec3, new_id
+from ..report import render_report
+from .storage import JsonFileStore
+
+DATA_DIR = Path(os.environ.get("THERMOLAB_DATA", Path(__file__).resolve().parents[2] / "data"))
+store = JsonFileStore(DATA_DIR)
+
+app = FastAPI(title="ThermoLab API", version=ENGINE_VERSION)
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+                   allow_methods=["*"], allow_headers=["*"])
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _get(pid: str) -> Project:
+    p = store.get(pid)
+    if p is None:
+        raise HTTPException(404, f"Project '{pid}' not found")
+    return p
+
+
+def _summary(p: Project) -> dict:
+    runs = store.list_runs(p.id)
+    last = next((r for r in runs if r["type"] == "steady"), None)
+    return {
+        "id": p.id, "name": p.name, "description": p.description, "created_at": p.created_at,
+        "updated_at": p.updated_at, "archived": p.archived, "illustrative": p.illustrative,
+        "component_count": len(p.components), "total_power_w": sum(c.power_w for c in p.components),
+        "thumbnail": {
+            "enclosure": p.enclosure.size_m.model_dump(), "wall_m": p.enclosure.wall_thickness_m,
+            "components": [{"kind": c.kind, "x": c.position_m.x, "y": c.position_m.y, "sx": c.size_m.x,
+                            "sy": c.size_m.y, "z": c.position_m.z} for c in p.components],
+        },
+        "run_count": len(runs),
+        "last_steady": None if not last else {
+            "status": last["result"]["status"], "created_at": last["created_at"],
+            "max_component_temperature_k": last["result"].get("summary", {}).get("max_component_temperature_k"),
+            "stale": last["input_hash"] != input_hash(p),
+        },
+    }
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "engine_version": ENGINE_VERSION}
+
+
+@app.get("/api/materials")
+def materials():
+    return [m.model_dump(mode="json") for m in LIBRARY]
+
+
+class CreateProject(BaseModel):
+    name: str = "Untitled enclosure"
+    template: Literal["blank", "demo"] = "blank"
+
+
+@app.get("/api/projects")
+def list_projects(include_archived: bool = False, q: str | None = Query(None)):
+    out = []
+    for p in store.list_projects():
+        if p.archived and not include_archived:
+            continue
+        if q and q.lower() not in (p.name + " " + p.description).lower():
+            continue
+        out.append(_summary(p))
+    return out
+
+
+@app.post("/api/projects", status_code=201)
+def create_project(body: CreateProject):
+    if body.template == "demo":
+        p = demo_project(body.name if body.name != "Untitled enclosure" else "Demo — Embedded controller enclosure")
+    else:
+        p = Project(
+            name=body.name,
+            enclosure=Enclosure(size_m=Vec3(x=0.2, y=0.15, z=0.08), wall_thickness_m=0.002, material_id="al-6061-t6"),
+            environment=Environment(ambient_temperature_k=298.15),
+        )
+    store.save(p)
+    return p.model_dump(mode="json")
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: str):
+    return _get(pid).model_dump(mode="json")
+
+
+@app.put("/api/projects/{pid}")
+def put_project(pid: str, project: Project):
+    existing = _get(pid)
+    if project.id != pid:
+        raise HTTPException(400, "Project id in body does not match URL")
+    project.created_at = existing.created_at
+    project.updated_at = _now()
+    store.save(project)
+    return {"updated_at": project.updated_at, "input_hash": input_hash(project)}
+
+
+@app.get("/api/projects/{pid}/hash")
+def project_hash(pid: str):
+    """Hash of the engineering inputs; equals a run's input_hash when its results are current."""
+    return {"input_hash": input_hash(_get(pid))}
+
+
+class PatchProject(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    archived: bool | None = None
+
+
+@app.patch("/api/projects/{pid}")
+def patch_project(pid: str, body: PatchProject):
+    p = _get(pid)
+    if body.name is not None:
+        if not body.name.strip():
+            raise HTTPException(422, "Project name cannot be empty")
+        p.name = body.name.strip()
+    if body.description is not None:
+        p.description = body.description
+    if body.archived is not None:
+        p.archived = body.archived
+    p.updated_at = _now()
+    store.save(p)
+    return _summary(p)
+
+
+@app.post("/api/projects/{pid}/duplicate", status_code=201)
+def duplicate_project(pid: str):
+    p = _get(pid)
+    copy = p.model_copy(deep=True)
+    copy.id = new_id("prj")
+    copy.name = f"{p.name} (copy)"
+    copy.created_at = copy.updated_at = _now()
+    copy.archived = False
+    store.save(copy)
+    return _summary(copy)
+
+
+@app.post("/api/projects/{pid}/validate")
+def validate_project(pid: str):
+    return [i.as_dict() for i in validate(_get(pid))]
+
+
+@app.post("/api/validate")
+def validate_document(project: Project):
+    return [i.as_dict() for i in validate(project)]
+
+
+class RunRequest(BaseModel):
+    type: Literal["steady", "transient"] = "steady"
+    label: str | None = None
+
+
+@app.post("/api/projects/{pid}/runs", status_code=201)
+async def create_run(pid: str, body: RunRequest):
+    """Runs the solver on the *saved* project. Phase-1 networks solve in milliseconds, so the
+    run executes in a worker thread and returns directly; the run record format already
+    carries a status so a queued background-job runner can be introduced without API changes."""
+    p = _get(pid)
+    fn = run_steady if body.type == "steady" else run_transient
+    result = await run_in_threadpool(fn, p)
+    existing = store.list_runs(pid)
+    run = {
+        "id": new_id("run"), "project_id": pid, "type": body.type, "created_at": _now(),
+        "label": body.label or f"{'Steady' if body.type == 'steady' else 'Transient'} #{1 + sum(r['type'] == body.type for r in existing)}",
+        "input_hash": result["input_hash"], "engine_version": ENGINE_VERSION,
+        "project_snapshot": p.model_dump(mode="json"), "result": result,
+    }
+    store.save_run(pid, run)
+    return run
+
+
+@app.get("/api/projects/{pid}/runs")
+def list_runs(pid: str):
+    _get(pid)
+    out = []
+    for r in store.list_runs(pid):
+        res = r["result"]
+        out.append({"id": r["id"], "type": r["type"], "label": r["label"], "created_at": r["created_at"],
+                    "input_hash": r["input_hash"], "status": res["status"], "summary": res.get("summary")})
+    return out
+
+
+@app.get("/api/projects/{pid}/runs/{rid}")
+def get_run(pid: str, rid: str):
+    r = store.get_run(pid, rid)
+    if r is None:
+        raise HTTPException(404, "Run not found")
+    return r
+
+
+@app.post("/api/solve/steady")
+async def solve_document(project: Project):
+    """Stateless solve of an unsaved document (no run record is stored)."""
+    return await run_in_threadpool(run_steady, project)
+
+
+@app.get("/api/projects/{pid}/runs/{rid}/report", response_class=HTMLResponse)
+def report(pid: str, rid: str, transient: str | None = None):
+    r = store.get_run(pid, rid)
+    if r is None:
+        raise HTTPException(404, "Run not found")
+    tr = store.get_run(pid, transient) if transient else None
+    return render_report(r, tr)

@@ -1,0 +1,275 @@
+"""Engineering report (printable HTML). Every number comes from the stored run record:
+inputs from the project snapshot, outputs from the solver result. Inputs and calculated
+values are labelled separately."""
+
+from __future__ import annotations
+
+from html import escape
+
+C0 = 273.15
+FACE_ORDER = ["left", "right", "front", "back", "top", "bottom"]
+
+
+def _c(k):
+    return "—" if k is None else f"{k - C0:.1f}"
+
+
+def _n(v, fmt="{:.3g}"):
+    return "—" if v is None else fmt.format(v)
+
+
+def _table(headers, rows, cls=""):
+    th = "".join(f"<th>{escape(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f'<table class="{cls}"><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def _tag(kind):
+    return {"in": '<span class="tag in">Input</span>', "calc": '<span class="tag calc">Calculated</span>',
+            "lib": '<span class="tag lib">Library</span>'}[kind]
+
+
+def render_report(run: dict, transient: dict | None = None) -> str:
+    p = run["project_snapshot"]
+    r = run["result"]
+    env, enc = p["environment"], p["enclosure"]
+    mm = lambda v: f"{v * 1e3:.1f}"
+    parts: list[str] = []
+    h = parts.append
+
+    h(f"<header><div class='brand'>ThermoLab · Engineering report</div><h1>{escape(p['name'])}</h1>"
+      f"<p class='meta'>Run <b>{escape(run['label'])}</b> · {escape(run['created_at'][:19].replace('T', ' '))} UTC · "
+      f"engine {escape(run['engine_version'])} · input hash <code>{escape(run['input_hash'])}</code></p>")
+    if p.get("illustrative"):
+        h("<p class='notice'>All inputs in this project are <b>illustrative engineering assumptions</b>, not measured "
+          "or datasheet values. Results demonstrate the method and must not be used as design data.</p>")
+    h("</header>")
+
+    if r["status"] != "converged":
+        h(f"<section><h2>Run failed</h2><p>{escape(r.get('message', ''))}</p>")
+        h(_table(["Severity", "Message"], [[escape(i["severity"]), escape(i["message"])] for i in r["issues"]]))
+        h("</section>")
+        return _wrap(p["name"], "".join(parts))
+
+    # 1. Project information
+    h("<section><h2>1. Project information</h2>")
+    h(_table(["Field", "Value"], [["Name", escape(p["name"])], ["Description", escape(p.get("description") or "—")],
+                                  ["Project id", f"<code>{escape(p['id'])}</code>"], ["Schema version", str(p["schema_version"])]]))
+    h("</section>")
+
+    # 2. Design configuration
+    s = enc["size_m"]
+    h("<section><h2>2. Design configuration</h2><h3>Enclosure " + _tag("in") + "</h3>")
+    h(_table(["External size (mm)", "Wall thickness (mm)", "Wall material", "Outer emissivity"],
+             [[f"{mm(s['x'])} × {mm(s['y'])} × {mm(s['z'])}", mm(enc["wall_thickness_m"]), escape(enc["material_id"]),
+               _n(enc.get("outer_emissivity")) if enc.get("outer_emissivity") is not None else "material default"]]))
+    h("<h3>Components " + _tag("in") + "</h3>")
+    h(_table(["Name", "Kind", "Material", "Position (mm)", "Size (mm)", "Power (W)", "R_jc (K/W)", "Limit (°C)"],
+             [[escape(c["name"]), c["kind"], escape(c["material_id"]),
+               f"{mm(c['position_m']['x'])}, {mm(c['position_m']['y'])}, {mm(c['position_m']['z'])}",
+               f"{mm(c['size_m']['x'])} × {mm(c['size_m']['y'])} × {mm(c['size_m']['z'])}",
+               f"{c['power_w']:.2f}", _n(c.get("junction_to_case_k_w")),
+               (f"{_c(c['temperature_limit_k'])} ({c['limit_basis']})" if c.get("temperature_limit_k") else "—")]
+              for c in p["components"]]))
+    if p["connections"]:
+        h("<h3>Thermal connections " + _tag("in") + "</h3>")
+        rows = []
+        for cn in p["connections"]:
+            m = cn["model"]
+            if m["type"] == "resistance":
+                desc = f"R = {m['resistance_k_w']:g} K/W"
+            else:
+                layers = " + ".join(f"{l['material_id']} {l['thickness_m'] * 1e3:g} mm" for l in m["layers"])
+                desc = f"A = {m['area_m2'] * 1e6:.1f} mm²; {layers}; R''c = {m['contact_resistance_m2k_w']:g} m²K/W"
+            rows.append([escape(cn["name"]), escape(cn["a"]), escape(cn["b"]), escape(desc)])
+        h(_table(["Name", "From", "To", "Model"], rows))
+    if p["fans"]:
+        h("<h3>Cooling " + _tag("in") + "</h3>")
+        h(_table(["Fan", "Enabled", "Inlet face", "Operating airflow (m³/h)", "Rated free air (m³/h)", "Heat to air (W)"],
+                 [[escape(f["name"]), "yes" if f["enabled"] else "no", f["face"], f"{f['operating_airflow_m3_s'] * 3600:.2f}",
+                   _n(f["rated_free_air_flow_m3_s"] and f["rated_free_air_flow_m3_s"] * 3600, "{:.2f}"),
+                   f"{f['heat_to_air_w']:g}"] for f in p["fans"]]))
+    h("</section>")
+
+    # 3. Material properties
+    h("<section><h2>3. Material properties " + _tag("lib") + "</h2>")
+    h(_table(["Material", "k (W/m·K)", "ρ (kg/m³)", "cp (J/kg·K)", "ε", "Basis", "Source"],
+             [[escape(m["name"]), f"{m['conductivity_w_mk']:g}" + (" (k(T) table)" if m.get("conductivity_table") else ""),
+               f"{m['density_kg_m3']:g}", f"{m['specific_heat_j_kgk']:g}", _n(m.get("emissivity")),
+               m["basis"], escape(m["source"])] for m in r["materials_used"]], "small"))
+    h("</section>")
+
+    # 4. Boundary conditions
+    h("<section><h2>4. Boundary conditions " + _tag("in") + "</h2>")
+    h(_table(["Quantity", "Value"], [
+        ["Ambient temperature", f"{_c(env['ambient_temperature_k'])} °C"],
+        ["Radiation surroundings", f"{_c(env['surroundings_temperature_k'])} °C" if env.get("surroundings_temperature_k") else "equal to ambient"],
+        ["Pressure", f"{env['pressure_pa'] / 1000:.3f} kPa"],
+        ["External air velocity", f"{env['external_air_velocity_m_s']:g} m/s"],
+        ["External convection", env["external_convection"]["mode"] + (f" (h = {env['external_convection']['h_manual_w_m2k']} W/m²K)" if env["external_convection"]["mode"] == "manual" else "")],
+        ["Internal convection", env["internal_convection"]["mode"] + (f" (h = {env['internal_convection']['h_manual_w_m2k']} W/m²K)" if env["internal_convection"]["mode"] == "manual" else "")],
+        ["External radiation", "included" if env["radiation_enabled"] else "excluded"],
+    ] + [[f"Face: {f}", enc["faces"][f]["type"] + (f" at {_c(enc['faces'][f]['temperature_k'])} °C" if enc["faces"][f]["type"] == "fixed_temperature" else "")] for f in FACE_ORDER]))
+    h("</section>")
+
+    # 5-7. Equations, methodology, solver
+    h("""<section><h2>5. Governing equations</h2><ul class='eq'>
+<li>Conduction (Fourier, 1-D): Q = −kA dT/dx, R<sub>cond</sub> = L/(kA)</li>
+<li>Convection (Newton): Q = hA(T<sub>s</sub> − T<sub>f</sub>), R<sub>conv</sub> = 1/(hA), h = Nu·k/L</li>
+<li>Radiation (Stefan–Boltzmann): Q = εσA(T<sub>s</sub><sup>4</sup> − T<sub>sur</sub><sup>4</sup>), temperatures in K</li>
+<li>Ventilation: Q = ρ c<sub>p</sub> V̇ (T<sub>air</sub> − T<sub>inlet</sub>)</li>
+<li>Nodal energy balance (steady): Σ<sub>j</sub> G<sub>ij</sub>(T<sub>i</sub> − T<sub>j</sub>) = Q<sub>i</sub></li>
+<li>Transient (lumped): C<sub>i</sub> dT<sub>i</sub>/dt = Q<sub>i</sub> − Σ<sub>j</sub> G<sub>ij</sub>(T<sub>i</sub> − T<sub>j</sub>), C = ρ c<sub>p</sub> V</li>
+</ul></section>""")
+    sv = r["solver"]
+    h("<section><h2>6. Simulation methodology</h2><p>The enclosure is discretised into a lumped thermal-resistance "
+      f"network of {sv['unknowns']} unknown nodes and {sv['conductors']} conductors (components, internal air, inner "
+      "and outer surface of each wall face, ambient and radiation boundaries). Convection coefficients are evaluated "
+      "from published correlations at the film temperature; nonlinear terms are resolved iteratively.</p></section>")
+    h("<section><h2>7. Solver configuration</h2>")
+    h(_table(["Setting", "Value"], [["Method", escape(sv["method"])], ["Tolerance", f"{sv['tolerance_k']:g} K"],
+                                    ["Max iterations", str(sv["max_iterations"])], ["Relaxation", f"{sv['relaxation']:g}"],
+                                    ["Iterations used", str(sv["iterations"])], ["Converged", "yes" if sv["converged"] else "NO"],
+                                    ["Max nodal residual", f"{sv['max_node_residual_w']:.2e} W"],
+                                    ["Condition number", f"{sv['condition_number']:.2e}"]]))
+    h("</section>")
+
+    # 8-9. Results
+    sm = r["summary"]
+    h("<section><h2>8. Results " + _tag("calc") + "</h2>")
+    h(_table(["Quantity", "Value"], [
+        ["Total heat generated", f"{sm['total_heat_w']:.3f} W"], ["Heat removed at boundaries", f"{sm['heat_removed_w']:.3f} W"],
+        ["Energy balance error", f"{sm['energy_balance_error']:.2e}"], ["Internal air temperature", f"{_c(sm['air_temperature_k'])} °C"],
+        ["Highest component (case) temperature", f"{_c(sm['max_component_temperature_k'])} °C"],
+        ["Highest junction temperature", f"{_c(sm['max_junction_temperature_k'])} °C"],
+    ]))
+    h("<h3>Heat removal by path</h3>")
+    h(_table(["Path", "Mechanism", "Heat (W)", "Share"],
+             [[escape(x["label"]), x["mechanism"], f"{x['heat_w']:.3f}", f"{100 * x['heat_w'] / sm['total_heat_w']:.1f} %" if sm["total_heat_w"] else "—"]
+              for x in sorted(r["heat_removal"], key=lambda x: -x["heat_w"])]))
+    h("</section><section><h2>9. Component-level results " + _tag("calc") + "</h2>")
+    h("<p class='small'>Component temperatures are lumped body (case) estimates. Junction temperatures are shown only "
+      "where a junction-to-case resistance was supplied. No spatial temperature field is computed.</p>")
+    h(_table(["Component", "Power (W)", "Case (°C)", "Junction (°C)", "Rise over ambient (K)", "Limit (°C)", "Margin (K)", "Status"],
+             [[escape(c["name"]), f"{c['power_w']:.2f}", _c(c["case_temperature_k"]), _c(c["junction_temperature_k"]),
+               f"{c['temperature_rise_k']:.1f}", f"{_c(c['limit_k'])} ({c['limit_basis']})" if c["limit_k"] else "—",
+               _n(c["margin_k"], "{:.1f}"), f"<span class='st {c['status']}'>{c['status'].replace('_', ' ')}</span>"]
+              for c in r["components"]]))
+    h("</section>")
+
+    if transient and transient["result"]["status"] == "converged":
+        tr = transient["result"]
+        h(f"<section><h2>9b. Transient response " + _tag("calc") + f"</h2><p class='small'>Run {escape(transient['label'])}: "
+          f"{tr['solver']['method']}, Δt = {tr['solver']['time_step_s']:g} s, duration {tr['solver']['duration_s']:g} s.</p>")
+        h(_svg_plot(tr))
+        h(_table(["Node", "Final (°C)", "Peak (°C)", "Time to limit (s)", "Time to threshold (s)"],
+                 [[escape(s["label"]), _c(s["final_k"]), _c(s["max_k"]), _n(s["time_to_limit_s"], "{:.0f}"),
+                   _n(s["time_to_threshold_s"], "{:.0f}")] for s in tr["series"]]))
+        h("</section>")
+
+    # 10. Observations — derived only from computed values
+    h("<section><h2>10. Engineering observations " + _tag("calc") + "</h2><ul>")
+    for line in observations(r):
+        h(f"<li>{escape(line)}</li>")
+    h("</ul></section>")
+
+    # 11. Assumptions & limitations
+    h("<section><h2>11. Assumptions and limitations</h2><ul>")
+    for a in r["assumptions"]:
+        h(f"<li>{escape(a)}</li>")
+    h("</ul>")
+    if r["issues"]:
+        h("<h3>Solver and model messages</h3>")
+        h(_table(["Severity", "Message"], [[i["severity"], escape(i["message"])] for i in r["issues"]], "small"))
+    h("</section>")
+    return _wrap(p["name"], "".join(parts))
+
+
+def observations(r: dict) -> list[str]:
+    out = []
+    comps = r["components"]
+    sm = r["summary"]
+    if comps:
+        key = lambda c: c["junction_temperature_k"] or c["case_temperature_k"]
+        hot = max(comps, key=key)
+        which = "junction" if hot["junction_temperature_k"] else "case"
+        out.append(f"Hottest node: {hot['name']} at {key(hot) - C0:.1f} °C ({which}).")
+        limited = [c for c in comps if c["margin_k"] is not None]
+        if limited:
+            tight = min(limited, key=lambda c: c["margin_k"])
+            out.append(f"Smallest temperature margin: {tight['name']}, {tight['margin_k']:.1f} K to its {tight['limit_basis']} limit.")
+        for c in comps:
+            if c["status"] == "exceeded":
+                out.append(f"{c['name']} exceeds its {c['limit_basis']} limit by {-c['margin_k']:.1f} K.")
+        for c in comps:
+            if c["power_w"] > 0 and c["heat_paths"]:
+                main = max(c["heat_paths"], key=lambda p: p["heat_w"])
+                out.append(f"{c['name']}: {100 * main['heat_w'] / c['power_w']:.0f} % of its heat leaves via “{main['label']}”.")
+    if sm["total_heat_w"] > 0:
+        by_mech: dict[str, float] = {}
+        for x in r["heat_removal"]:
+            by_mech[x["mechanism"]] = by_mech.get(x["mechanism"], 0) + x["heat_w"]
+        share = ", ".join(f"{k} {100 * v / sm['total_heat_w']:.0f} %" for k, v in sorted(by_mech.items(), key=lambda kv: -kv[1]))
+        out.append(f"Heat leaves the system by: {share}.")
+    return out
+
+
+def _svg_plot(tr: dict) -> str:
+    W, H, pad = 680, 240, 40
+    t = tr["times_s"]
+    series = [s for s in tr["series"] if s["role"] != "air"] + [s for s in tr["series"] if s["role"] == "air"]
+    allv = [v for s in series for v in s["temperature_k"]]
+    lo, hi = min(allv) - C0, max(allv) - C0
+    hi = hi + (hi - lo) * 0.05 + 1e-9
+    tx = lambda x: pad + (W - pad - 10) * x / t[-1]
+    ty = lambda y: H - 25 - (H - 35) * ((y - C0) - lo) / (hi - lo)
+    colors = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0891b2", "#be185d", "#4b5563"]
+    lines = []
+    for i, s in enumerate(series):
+        pts = " ".join(f"{tx(x):.1f},{ty(y):.1f}" for x, y in zip(t, s["temperature_k"]))
+        lines.append(f"<polyline fill='none' stroke='{colors[i % len(colors)]}' stroke-width='1.5' points='{pts}'/>")
+        lines.append(f"<text x='{W - 8}' y='{ty(s['final_k']) - 3:.1f}' text-anchor='end' font-size='10' fill='{colors[i % len(colors)]}'>{escape(s['label'])}</text>")
+    ticks = "".join(f"<text x='{pad - 4}' y='{ty(v + C0) + 3:.1f}' text-anchor='end' font-size='10'>{v:.0f}</text>"
+                    for v in _nice_ticks(lo, hi))
+    return (f"<svg viewBox='0 0 {W} {H}' width='100%' role='img' aria-label='Temperature versus time'>"
+            f"<line x1='{pad}' y1='{H - 25}' x2='{W - 10}' y2='{H - 25}' stroke='#999'/>"
+            f"<line x1='{pad}' y1='10' x2='{pad}' y2='{H - 25}' stroke='#999'/>{ticks}"
+            f"<text x='{(W + pad) / 2}' y='{H - 5}' text-anchor='middle' font-size='10'>Time (s), 0 – {t[-1]:g}</text>"
+            f"<text x='10' y='{H / 2}' font-size='10' transform='rotate(-90 10 {H / 2})' text-anchor='middle'>°C</text>"
+            + "".join(lines) + "</svg>")
+
+
+def _nice_ticks(lo, hi, n=5):
+    import math
+    span = hi - lo
+    step = 10 ** math.floor(math.log10(span / n)) if span > 0 else 1
+    for m in (1, 2, 5, 10):
+        if span / (step * m) <= n:
+            step *= m
+            break
+    v = math.ceil(lo / step) * step
+    out = []
+    while v <= hi:
+        out.append(v)
+        v += step
+    return out
+
+
+def _wrap(title: str, body: str) -> str:
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ThermoLab report — {escape(title)}</title>
+<style>
+:root{{--ink:#16181d;--mute:#5b616e;--line:#d9dce1;--accent:#1d4ed8}}
+*{{box-sizing:border-box}} body{{font:13px/1.5 Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ink);max-width:960px;margin:32px auto;padding:0 24px}}
+h1{{font-size:22px;margin:4px 0}} h2{{font-size:15px;margin:28px 0 8px;padding-bottom:4px;border-bottom:1px solid var(--line)}}
+h3{{font-size:13px;margin:16px 0 6px;color:var(--mute);font-weight:600}} .brand{{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}}
+.meta{{color:var(--mute);margin:0}} code{{font:12px ui-monospace,Consolas,monospace}}
+.notice{{border-left:3px solid #b45309;background:#fffbeb;padding:8px 12px;margin:12px 0}}
+table{{border-collapse:collapse;width:100%;margin:6px 0 10px;font-variant-numeric:tabular-nums}}
+th,td{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}} th{{font-weight:600;color:var(--mute);font-size:12px}}
+table.small td{{font-size:12px}} .small{{font-size:12px;color:var(--mute)}}
+.tag{{font-size:10px;font-weight:600;padding:1px 6px;border-radius:3px;vertical-align:middle;margin-left:6px;letter-spacing:.03em}}
+.tag.in{{background:#eef2ff;color:#3730a3}} .tag.calc{{background:#ecfdf5;color:#065f46}} .tag.lib{{background:#f3f4f6;color:#374151}}
+.st{{font-weight:600}} .st.exceeded{{color:#b91c1c}} .st.approaching{{color:#b45309}} .st.ok{{color:#047857}}
+ul.eq li{{margin:3px 0}} @media print{{body{{margin:0;max-width:none}} section{{break-inside:avoid-page}}}}
+</style></head><body>{body}</body></html>"""

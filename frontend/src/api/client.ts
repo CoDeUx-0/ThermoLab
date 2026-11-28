@@ -1,0 +1,52 @@
+import type { Material, Project, ProjectSummary } from '../types/project'
+import type { Run, RunSummary } from '../types/results'
+
+export class ApiError extends Error {
+  status: number
+  detail: unknown
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message)
+    this.status = status
+    this.detail = detail
+  }
+}
+
+async function req<T>(method: string, url: string, body?: unknown): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method,
+      headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+  } catch {
+    throw new ApiError(0, 'Cannot reach the ThermoLab engine server. Is the backend running on port 8000?')
+  }
+  if (!res.ok) {
+    let detail: unknown = undefined
+    try { detail = await res.json() } catch { /* not json */ }
+    const msg = typeof (detail as { detail?: unknown })?.detail === 'string'
+      ? (detail as { detail: string }).detail
+      : `Request failed (${res.status})`
+    throw new ApiError(res.status, msg, detail)
+  }
+  return res.json() as Promise<T>
+}
+
+export const api = {
+  health: () => req<{ status: string; engine_version: string }>('GET', '/api/health'),
+  materials: () => req<Material[]>('GET', '/api/materials'),
+  listProjects: (includeArchived = false, q = '') =>
+    req<ProjectSummary[]>('GET', `/api/projects?include_archived=${includeArchived}${q ? `&q=${encodeURIComponent(q)}` : ''}`),
+  createProject: (name: string, template: 'blank' | 'demo') => req<Project>('POST', '/api/projects', { name, template }),
+  getProject: (id: string) => req<Project>('GET', `/api/projects/${id}`),
+  saveProject: (p: Project) => req<{ updated_at: string; input_hash: string }>('PUT', `/api/projects/${p.id}`, p),
+  patchProject: (id: string, patch: { name?: string; archived?: boolean; description?: string }) =>
+    req<ProjectSummary>('PATCH', `/api/projects/${id}`, patch),
+  duplicateProject: (id: string) => req<ProjectSummary>('POST', `/api/projects/${id}/duplicate`),
+  listRuns: (id: string) => req<RunSummary[]>('GET', `/api/projects/${id}/runs`),
+  getRun: (id: string, runId: string) => req<Run>('GET', `/api/projects/${id}/runs/${runId}`),
+  createRun: (id: string, type: 'steady' | 'transient') => req<Run>('POST', `/api/projects/${id}/runs`, { type }),
+  reportUrl: (id: string, runId: string, transientId?: string) =>
+    `/api/projects/${id}/runs/${runId}/report${transientId ? `?transient=${transientId}` : ''}`,
+}

@@ -1,0 +1,163 @@
+// Mirrors backend/thermolab/engine/runner.py result documents.
+
+export interface Issue {
+  severity: 'error' | 'warning' | 'info'
+  code: string
+  message: string
+  path: string | null
+  refs: string[]
+}
+
+export interface EdgeResult {
+  id: string
+  a: string
+  b: string
+  kind: string
+  label: string
+  conductance_w_k: number
+  resistance_k_w: number | null
+  heat_flow_w: number
+  delta_t_k: number
+  calc: Record<string, unknown> & {
+    model?: string
+    formula?: string
+    reference?: string
+    h_w_m2k?: number
+    inputs?: Record<string, unknown>
+    notes?: string[]
+    within_validity_range?: boolean
+    faces?: Record<string, unknown>[]
+  }
+  meta: Record<string, unknown>
+}
+
+export interface NodeResult {
+  id: string
+  label: string
+  kind: string
+  temperature_k: number
+  heat_w: number
+  boundary: boolean
+  capacitance_j_k: number
+  component_id: string | null
+  face: string | null
+}
+
+export type LimitStatus = 'ok' | 'approaching' | 'exceeded' | 'not_evaluated' | 'no_limit'
+
+export interface ComponentResult {
+  id: string
+  name: string
+  kind: string
+  power_w: number
+  case_temperature_k: number
+  junction_temperature_k: number | null
+  temperature_rise_k: number
+  limit_k: number | null
+  limit_basis: 'case' | 'junction'
+  margin_k: number | null
+  status: LimitStatus
+  heat_paths: { edge_id: string; label: string; to: string; kind: string; heat_w: number; resistance_k_w: number | null }[]
+  biot: number | null
+  exposed_area_m2: number
+}
+
+export interface SteadyResult {
+  type: 'steady'
+  status: 'converged' | 'failed'
+  engine_version: string
+  input_hash: string
+  elapsed_s: number
+  message?: string
+  summary: {
+    ambient_temperature_k: number
+    air_temperature_k: number
+    total_heat_w: number
+    heat_removed_w: number
+    energy_balance_error: number
+    hottest_component_id: string | null
+    max_component_temperature_k: number | null
+    max_junction_temperature_k: number | null
+    components_exceeded: number
+    components_approaching: number
+  }
+  solver: {
+    method: string
+    nonlinear: boolean
+    converged: boolean
+    iterations: number
+    tolerance_k: number
+    max_iterations: number
+    relaxation: number
+    max_node_residual_w: number
+    condition_number: number
+    unknowns: number
+    conductors: number
+    history: { iteration: number; max_delta_k: number; max_residual_w: number }[]
+  }
+  components: ComponentResult[]
+  nodes: NodeResult[]
+  edges: EdgeResult[]
+  heat_removal: { edge_id: string; label: string; mechanism: string; face: string | null; heat_w: number }[]
+  issues: Issue[]
+  assumptions: string[]
+}
+
+export interface TransientSeries {
+  node_id: string
+  component_id: string | null
+  label: string
+  role: 'case' | 'junction' | 'air'
+  temperature_k: number[]
+  final_k: number
+  max_k: number
+  time_to_limit_s: number | null
+  time_to_threshold_s: number | null
+}
+
+export interface TransientResult {
+  type: 'transient'
+  status: 'converged' | 'failed'
+  input_hash: string
+  elapsed_s: number
+  message?: string
+  times_s: number[]
+  series: TransientSeries[]
+  heat_in_w: number[]
+  heat_out_w: number[]
+  stored_energy_change_j: number
+  solver: {
+    method: string
+    time_step_s: number
+    duration_s: number
+    steps: number
+    output_every_steps: number
+    max_picard_iterations: number
+    fastest_time_constant_s: number
+  }
+  issues: Issue[]
+  assumptions: string[]
+}
+
+export type AnyResult = SteadyResult | TransientResult
+
+export interface Run<R extends AnyResult = AnyResult> {
+  id: string
+  project_id: string
+  type: 'steady' | 'transient'
+  created_at: string
+  label: string
+  input_hash: string
+  engine_version: string
+  result: R
+}
+
+export interface RunSummary {
+  id: string
+  type: 'steady' | 'transient'
+  label: string
+  created_at: string
+  input_hash: string
+  status: string
+  summary?: SteadyResult['summary']
+}

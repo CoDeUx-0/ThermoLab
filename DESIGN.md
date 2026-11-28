@@ -1,0 +1,66 @@
+# ThermoLab — Design System
+
+Precise, technical, approachable. A workspace, not a dashboard. Colour carries meaning; chrome stays quiet.
+
+## Principles
+1. **Data is the hero.** Neutral chrome; saturated colour is reserved for temperature data and status.
+2. **Inputs vs. outputs are always distinguishable.** Inputs are editable fields; calculated values are read-only, tabular, and carry a `calc` affordance (mono numerals, no field border).
+3. **Every number has a unit.** Units sit beside values in `fg-muted`, never omitted.
+4. **Density without noise.** 13 px base, 4 px grid, 1 px hairlines; no cards-in-cards, no shadows except overlays.
+5. **Honesty in visuals.** Lumped model → component-level colour fills only. No interpolated heat maps.
+
+## Tokens (defined in `frontend/src/index.css` `@theme`)
+| Token | Value | Use |
+|---|---|---|
+| `bg` | `#0d0f12` | app background, canvas |
+| `panel` | `#14171c` | side panels, top bar |
+| `panel-2` | `#1a1e24` | inputs, table headers, hover rows |
+| `raised` | `#232831` | menus, tooltips, pressed buttons |
+| `line` | `#262b33` | hairline dividers |
+| `line-strong` | `#363c47` | input borders, focusable outlines at rest |
+| `fg` | `#e7e9ed` | primary text (14.8:1 on panel) |
+| `fg-muted` | `#a3aab6` | labels, units (7.7:1 on panel) |
+| `fg-subtle` | `#858d9b` | tertiary text, never for essential info (5.4:1 on panel) |
+| `accent` | `#5b9bff` | selection, primary action, focus ring (6.5:1 on panel) |
+| `accent-strong` | `#2f6fe0` | primary button fill (text `#fff` 4.7:1); hover `#2a63cc`, active `#2559bb` (darken, never lighten) |
+| `ok` | `#45c08f` | within limit |
+| `warn` | `#e8a640` | approaching limit, warnings |
+| `danger` | `#f06464` | exceeded limit, errors |
+| `info` | `#7fb2ff` | info messages |
+
+Radius: `2px` fields/buttons, `4px` menus/popovers. Nothing larger.
+Type: system UI stack (Segoe UI Variable / Inter / system-ui); numerals `tabular-nums`; mono stack (Cascadia Code / JetBrains Mono / Consolas) for ids and hashes.
+Scale: 11 (micro labels, uppercase +0.06em), 12 (secondary), 13 (base), 14 (section titles), 16 (page title).
+
+## Thermal scale
+Sequential, perceptually ordered, distinguishable on dark: `#2b4c9b → #2f86c9 → #3fb8a8 → #a8d05a → #f2c14e → #ef7d3c → #d9342b`.
+Range = min/max over ambient, component bodies and wall surface nodes (`thermalRange()` in `lib/thermal.ts`, shared by 2D and 3D so legends always agree; legend always visible with °C ticks). Exceeded limits additionally get a dashed `danger` outline + ⚠ glyph so status never depends on colour alone.
+
+## Components
+- **NumberField**: label · value · unit. Commits on Enter/blur, Esc reverts, ↑/↓ steps (Shift ×10). Invalid → `danger` border + message below, `aria-invalid`.
+- **Button**: `primary` (accent-strong fill), `default` (panel-2 + line-strong border), `ghost`. States: hover (+1 surface step), focus-visible (2 px accent ring, 1 px offset), active (raised), disabled (40 % opacity, no pointer), loading (spinner replaces icon, label kept).
+- **Segmented control**: mode switch Design / Simulate / Analyze.
+- **Panel header**: 11 px uppercase micro label + optional actions, 32 px tall.
+- **Status chip**: dot + text (ok / approaching / exceeded / not evaluated / no limit).
+
+## 3D viewport
+- Fourth canvas view (`Top · Front · Side · 3D`, keys 1–4); the view choice is shared by Design and Analyze.
+- Wall display: **Cutaway** (default; walls between camera and cavity ghosted to 6 % so the interior is visible; walls show their *inner* surface node), **X-ray** (all walls 16 %), **Solid** (opaque shell, *outer* surface node; interior overlays — labels, connections, fan arrows — are hidden so nothing appears to float through solid walls).
+- Flat Lambert shading with strong ambient (0.72) + soft key light (0.34) so thermal colours stay close to the legend.
+- Edges carry state: accent = selected (drawn through geometry), danger = overlap / limit exceeded, warn = adiabatic face, hover = `#c4d3ea`.
+- Labels are DOM (CSS2D), decluttered in screen space each frame: selected → exceeded → hottest/most powerful keep their label.
+- Picking: a connection line wins over what it crosses, except the parts it connects; opaque walls block what is behind them.
+- WebGL colours are read from the CSS tokens at runtime (`lib/tokens.ts`), never duplicated.
+
+## Layout
+Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 220 px (resizable, collapsible). Canvas fills the rest.
+
+## Decisions log
+- 2026-11-28 — Dark neutral workspace, single blue accent; colour saturation reserved for thermal data. Rationale: engineering tools are used for long sessions; data must stand out from chrome.
+- 2026-11-28 — No charting dependency: charts are hand-built SVG for precise axis/unit control and zero bundle cost.
+- 2026-11-28 — Primary fill darkened to `#2f6fe0` (was `#3b7cf0`, 3.9:1 with white — failed AA). Hover/active darken.
+- 2026-11-28 — Analyze layout uses a container query (`@4xl`), not a viewport breakpoint: available width depends on sidebar sizes.
+- 2026-11-28 — Thermal legend is a horizontal bar, bottom-right of the canvas, so it never collides with the canvas toolbar.
+- 2026-11-28 — 3D view added as a lazily loaded chunk (three.js ≈148 kB gzip, only fetched on first use). Rationale: most sessions stay in 2D; first paint must not pay for WebGL.
+- 2026-11-28 — 3D colours one flat value per component and per wall face; no interpolated surfaces, consistent with the lumped model (principle 5).
+- 2026-11-28 — Floating canvas toolbars wrap instead of overflowing in narrow panes (Analyze); segmented labels never break.
