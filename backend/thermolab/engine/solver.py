@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -240,7 +240,11 @@ class TransientResult:
     issues: list[Issue] = field(default_factory=list)
 
 
-def solve_transient(net: ThermalNetwork, settings: TransientSettings) -> TransientResult:
+def solve_transient(net: ThermalNetwork, settings: TransientSettings,
+                    on_step: Callable[[float, float, dict, list], None] | None = None) -> TransientResult:
+    """Backward Euler with Picard iteration per step. `on_step(t, h, T, G)` is called at t = 0 (h = 0) and after
+    every converged step with the step size h, the node temperatures and the conductance set used (a sub-model
+    can co-step with the network on exactly the same boundary data)."""
     settings.validate()
     asm = _Assembler(net)
     if asm.n == 0:
@@ -310,6 +314,8 @@ def solve_transient(net: ThermalNetwork, settings: TransientSettings) -> Transie
     heat_out: list[float] = []
     stored: list[float] = []
     record(0.0, G0)
+    if on_step:
+        on_step(0.0, 0.0, dict(T), G0)
 
     x_old = np.array([T[nid] for nid in asm.unknown])
     max_picard = 0
@@ -340,6 +346,8 @@ def solve_transient(net: ThermalNetwork, settings: TransientSettings) -> Transie
         if np.any(x <= 0):
             raise SolverError("non_physical", f"Non-positive absolute temperature at t = {t:g} s")
         x_old = x
+        if on_step:
+            on_step(t, h, dict(T), G)
         if step % settings.output_every == 0 or step == nsteps:
             record(t, G)
 

@@ -189,3 +189,30 @@ def test_cutouts_round_trip_and_report(client):
     assert rep.status_code == 200 and "Cut-out cells removed" in rep.text
     bad = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "model": "block"})
     assert bad.status_code == 422
+
+
+def test_transient_spatial_run_requires_current_transient_run(client):
+    p = client.post("/api/projects", json={"template": "demo_advanced"}).json()
+    pid = p["id"]
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["transient"].update(duration_s=120.0, time_step_s=4.0)
+    client.put(f"/api/projects/{pid}", json=doc)
+    body = {"target": "component:pcb", "cells_long": 30, "analysis": "transient"}
+    assert client.post(f"/api/projects/{pid}/spatial", json=body).status_code == 409  # no transient run
+    tr = client.post(f"/api/projects/{pid}/runs", json={"type": "transient"}).json()
+    res = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert res.status_code == 201
+    run = res.json()
+    r = run["result"]
+    assert run["base_run_id"] == tr["id"] and r["analysis"] == "transient"
+    assert len(r["times_s"]) == r["time"]["field_steps"] + 1 == 31
+    assert len(r["frames"][0]["temperature_k"]) == r["cells"][1]
+    assert r["summary"]["analysis"] == "transient"
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "target": "component:q1"}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "field_steps": 10}).status_code == 422
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["transient"]["duration_s"] = 160.0
+    client.put(f"/api/projects/{pid}", json=doc)
+    stale = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert stale.status_code == 409 and "out of date" in stale.json()["detail"]

@@ -4,8 +4,8 @@ import { fieldDataUrl, isolines } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
 import { useStale, useWS } from '../store/workspace'
-import type { CouplingMode, HeatInput, LayerSpec, SpatialModel, SpatialResult, SpatialSlice, SpatialTarget } from '../types/results'
-import { ChartFrame, useWidth } from './charts'
+import { transientFootprints, transientStats, type CouplingMode, type HeatInput, type LayerSpec, type SpatialModel, type SpatialResult, type SpatialSlice, type SpatialTarget } from '../types/results'
+import { ChartFrame, LineChart, useWidth } from './charts'
 import { Button, Icon, IconButton, NumberField, Segmented, Select, Spinner, StatusChip, TextField, Toggle } from './ui'
 
 const GRIDS = [
@@ -20,6 +20,19 @@ const GRIDS_3D = [
   { value: '150000', label: '150k', title: 'Fine: about 150,000 cells (a few seconds)' },
 ] as const
 type Grid3Key = (typeof GRIDS_3D)[number]['value']
+const GRIDS_T = [
+  { value: '40', label: 'Coarse', title: '40 cells on the long side' },
+  { value: '60', label: 'Standard', title: '60 cells on the long side' },
+  { value: '100', label: 'Fine', title: '100 cells on the long side (slower: one solve per time step)' },
+] as const
+type GridTKey = (typeof GRIDS_T)[number]['value']
+const STEPS_T = [
+  { value: '150', label: '150', title: 'At most 150 field time steps' },
+  { value: '300', label: '300', title: 'At most 300 field time steps' },
+  { value: '600', label: '600', title: 'At most 600 field time steps (slower)' },
+] as const
+type StepsKey = (typeof STEPS_T)[number]['value']
+type Analysis = 'steady' | 'transient'
 
 type LayerRow = LayerSpec & { key: number }
 let layerKey = 0
@@ -59,7 +72,9 @@ export function SpatialPanel() {
   const runningSteady = useWS((s) => s.running)
   const fieldOverlay = useWS((s) => s.fieldOverlay)
   const setFieldOverlay = useWS((s) => s.setFieldOverlay)
+  const transient = useWS((s) => s.transient)
   const steadyStale = useStale('steady')
+  const transientStale = useStale('transient')
   const fieldStale = useStale('spatial')
 
   const [targets, setTargets] = useState<SpatialTarget[] | null>(null)
@@ -73,6 +88,9 @@ export function SpatialPanel() {
   const [grid3, setGrid3] = useState<Grid3Key>((String(spatial?.request?.max_cells ?? 60000) as Grid3Key))
   const [layers, setLayers] = useState<LayerRow[]>(() => (spatial?.request?.layers ?? []).map((l) => ({ ...l, key: ++layerKey })))
   const [areaFrac, setAreaFrac] = useState<number>(spatial?.request?.heat_area_fraction ?? 1)
+  const [analysisPick, setAnalysis] = useState<Analysis>(spatial?.request?.analysis ?? 'steady')
+  const [gridT, setGridT] = useState<GridTKey>(spatial?.request?.analysis === 'transient' && GRIDS_T.some((g) => g.value === String(spatial.request!.cells_long)) ? String(spatial.request!.cells_long) as GridTKey : '60')
+  const [stepsT, setStepsT] = useState<StepsKey>(STEPS_T.some((g) => g.value === String(spatial?.request?.field_steps)) ? String(spatial!.request!.field_steps) as StepsKey : '300')
 
   useEffect(() => {
     let live = true
@@ -88,11 +106,17 @@ export function SpatialPanel() {
     }
   }, [targets, target])
 
-  const steadyOk = steady?.result.status === 'converged'
-  const blockReason = !steadyOk ? 'Needs a converged steady-state run.' : steadyStale ? 'The steady results are out of date with the current inputs.' : null
   const f = spatial?.result.status === 'converged' ? spatial.result : null
   const tgt0 = targets?.find((t) => t.ref === target)
   const tgt = tgt0 && { ...tgt0, model: tgt0.model ?? 'plate', models: tgt0.models ?? [tgt0.model ?? 'plate'] }
+  const canTransient = tgt?.kind === 'component' && tgt.models.includes('plate')
+  const analysis: Analysis = canTransient ? analysisPick : 'steady'
+  const isT = analysis === 'transient'
+  const steadyOk = steady?.result.status === 'converged'
+  const transientOk = transient?.result.status === 'converged'
+  const blockReason = isT
+    ? (!transientOk ? 'Needs a converged transient run.' : transientStale ? 'The transient results are out of date with the current inputs.' : null)
+    : (!steadyOk ? 'Needs a converged steady-state run.' : steadyStale ? 'The steady results are out of date with the current inputs.' : null)
   const materialK = useMemo(() => {
     if (!tgt0) return null
     const [kind, id] = tgt0.ref.split(':')
@@ -101,7 +125,7 @@ export function SpatialPanel() {
     return lib.find((m) => m.id === matId) ?? null
   }, [tgt0, project])
 
-  const model: SpatialModel = tgt && modelPick && tgt.models.includes(modelPick) ? modelPick : tgt?.model ?? 'plate'
+  const model: SpatialModel = isT ? 'plate' : tgt && modelPick && tgt.models.includes(modelPick) ? modelPick : tgt?.model ?? 'plate'
   const comp = tgt?.kind === 'component' ? project.components.find((c) => `component:${c.id}` === tgt.ref) : undefined
   const needsHeatInput = model === 'block' && !!comp && comp.power_w > 0
   const heatInputRequired = needsHeatInput && comp?.junction_to_case_k_w != null
@@ -113,7 +137,7 @@ export function SpatialPanel() {
   const layerError = stackDepth !== null && stackTotal > stackDepth * (1 + 1e-9)
     ? `The layers add up to ${fmt(stackTotal * 1e3, 3)} mm, more than the part's ${fmt(stackDepth * 1e3, 3)} mm from the ${hi} face.` : null
   const missingInput = needsHeatInput && hi === null ? `Choose where the heat of ${comp!.name} enters its body.` : layerError
-  const canCouple = tgt?.kind === 'component' && model === 'plate'
+  const canCouple = tgt?.kind === 'component' && model === 'plate' && !isT
   const mode: CouplingMode = canCouple ? coupling : 'one_way'
   const pickTarget = (ref: string) => { setTarget(ref); setModelPick(null); setHeatInput(''); setLayers([]); setAreaFrac(1) }
   const controls = (
@@ -125,6 +149,7 @@ export function SpatialPanel() {
           <div className="mb-1 text-xs text-fg-muted">{model === 'block' ? 'Grid (cells)' : 'Grid'}</div>
           {model === 'block'
             ? <Segmented ariaLabel="Grid size in cells" size="sm" value={grid3} onChange={setGrid3} options={GRIDS_3D.map((g) => ({ ...g }))} />
+            : isT ? <Segmented ariaLabel="Grid resolution" size="sm" value={gridT} onChange={setGridT} options={GRIDS_T.map((g) => ({ ...g }))} />
             : <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />}
         </div>
         <div className="min-w-0">
@@ -133,19 +158,34 @@ export function SpatialPanel() {
             <Segmented ariaLabel="Coupling with the network model" size="sm" value={coupling} onChange={setCoupling}
               options={[{ value: 'one_way', label: 'One-way', title: 'Field only; the network results are not changed' },
                 { value: 'two_way', label: 'Two-way', title: 'Feed the resolved spreading back into the network and iterate' }]} />
-          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={model === 'block' ? 'Two-way coupling is available for the 2D plate model' : 'A heat-sink base already carries a spreading resistance in the network'}>One-way only</div>}
+          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={isT ? 'Two-way coupling applies to steady fields' : model === 'block' ? 'Two-way coupling is available for the 2D plate model' : 'A heat-sink base already carries a spreading resistance in the network'}>One-way only</div>}
         </div>
       </div>
-      {tgt && (tgt.models.length > 1 || model === 'block') && (
-        <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[auto_minmax(0,1fr)] @lg:items-end">
+      {tgt && (tgt.models.length > 1 || model === 'block' || canTransient) && (
+        <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
+          {canTransient && (
+            <div className="min-w-0">
+              <div className="mb-1 text-xs text-fg-muted">Analysis</div>
+              <Segmented ariaLabel="Steady or transient field" size="sm" value={analysis} onChange={setAnalysis}
+                options={[{ value: 'steady', label: 'Steady', title: 'Field of the current steady run' },
+                  { value: 'transient', label: 'Transient', title: 'Field over time, stepped with the current transient run' }]} />
+            </div>
+          )}
+          {isT ? (
+            <div className="min-w-0">
+              <div className="mb-1 text-xs text-fg-muted">Time steps (max)</div>
+              <Segmented ariaLabel="Most field time steps" size="sm" value={stepsT} onChange={setStepsT} options={STEPS_T.map((g) => ({ ...g }))} />
+            </div>
+          ) : (
           <div className="min-w-0">
             <div className="mb-1 text-xs text-fg-muted">Model</div>
             {tgt.models.length > 1 ? (
               <Segmented ariaLabel="Conduction model" size="sm" value={model} onChange={setModelPick}
                 options={[{ value: 'plate', label: '2D plate', title: 'In-plane conduction, uniform through the thickness' },
                   { value: 'block', label: '3D block', title: 'Full 3D conduction, including through the thickness' }]} />
-            ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title="Thickness is more than 25 % of the smaller in-plane side: a 2D plate does not apply">3D block</div>}
+            ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={model === 'block' ? 'Thickness is more than 25 % of the smaller in-plane side: a 2D plate does not apply' : 'Thin part: in-plane conduction'}>{model === 'block' ? '3D block' : '2D plate'}</div>}
           </div>
+          )}
           {needsHeatInput && (
             <Select label={heatInputRequired ? 'Heat enters through (required)' : 'Heat enters through'} value={hi ?? ''} disabled={busy}
               options={[...(hi === null ? [{ value: '' as const, label: 'Choose…' }] : []), ...HEAT_INPUTS]} onChange={(v) => setHeatInput(v)} />
@@ -161,12 +201,14 @@ export function SpatialPanel() {
           placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
           onCommit={setKOverride} disabled={busy} />
         <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !!missingInput || !target || busy}
-          title={blockReason ?? missingInput ?? `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`}
-          onClick={() => runSpatial(model === 'block'
+          title={blockReason ?? missingInput ?? (isT ? 'Solve the 2D field over the transient run (one solve per time step; several seconds)' : `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`)}
+          onClick={() => runSpatial(isT
+            ? { target, cells_long: Number(gridT), k_inplane_w_mk: kOverride, coupling: 'one_way', model: 'plate', analysis: 'transient', field_steps: Number(stepsT) }
+            : model === 'block'
             ? { target, cells_long: 400, max_cells: Number(grid3), k_inplane_w_mk: kOverride, coupling: 'one_way', model, heat_input: hi,
                 layers: useLayers.map(({ key: _k, ...l }) => l), heat_area_fraction: faceInput ? areaFrac : 1 }
             : { target, cells_long: Number(grid), k_inplane_w_mk: kOverride, coupling: mode, model })}>
-          {mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
+          {isT ? 'Solve over time' : mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
         </Button>
       </div>
     </div>
@@ -174,8 +216,10 @@ export function SpatialPanel() {
 
   return (
     <ChartFrame title="Spatial field · finite volume"
-      subtitle="Temperature inside one part (2D plate or 3D block), driven by the current steady run (sub-model)"
-      table={f ? { headers: ['Footprint', f.model === 'block' ? 'Face' : 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise vs part mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
+      subtitle="Temperature inside one part (2D plate or 3D block), driven by the current steady or transient run (sub-model)"
+      table={f?.analysis === 'transient' ? { headers: ['Footprint', 'Coupling', 'Peak max (°C)', 'Peak at (s)', 'Peak mean (°C)', 'Final mean (°C)'],
+        rows: transientFootprints(f).map((p) => [p.name, p.coupling === 'heat_flow' ? 'imposed heat flow' : 'lumped temperature', degC(p.peak_max_k, 2), fmt(p.peak_time_s, 0), degC(p.peak_mean_k, 2), degC(p.final_mean_k, 2)]) }
+      : f ? { headers: ['Footprint', f.model === 'block' ? 'Face' : 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise vs part mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
         rows: f.footprints.map((p) => [p.name, f.model === 'block' ? (p.faces ?? []).map((x) => FACE_NAME[x.face]).join(', ') : p.coupling === 'heat_flow' ? 'imposed heat flow' : 'lumped temperature', fmt(p.heat_in_w, 3), degC(p.mean_temperature_k, 2), degC(p.max_temperature_k, 2),
           fmt(p.rise_above_plate_mean_k, 2), fmtSig(p.spreading_resistance_k_w, 3), fmtSig(p.lumped_spreading_k_w, 3)]) } : undefined}>
       <div className="@container space-y-3">
@@ -196,30 +240,37 @@ export function SpatialPanel() {
         {blockReason && (
           <div className="flex flex-wrap items-center gap-2 rounded-xs border border-line bg-panel-2 px-2.5 py-1.5 text-xs text-warn">
             <Icon.Warn size={12} /><span className="min-w-0 flex-1">{blockReason} The field takes its boundary conditions from it.</span>
-            <Button icon={<Icon.Play size={11} />} loading={runningSteady === 'steady'} disabled={!!runningSteady} onClick={() => runSteady('steady')}>Run steady</Button>
+            {isT
+              ? <Button icon={<Icon.Play size={11} />} loading={runningSteady === 'transient'} disabled={!!runningSteady} onClick={() => runSteady('transient')}>Run transient</Button>
+              : <Button icon={<Icon.Play size={11} />} loading={runningSteady === 'steady'} disabled={!!runningSteady} onClick={() => runSteady('steady')}>Run steady</Button>}
           </div>
         )}
         {error && <p className="rounded-xs border border-danger/40 px-2.5 py-1.5 text-xs text-danger" role="alert">{error}</p>}
-        {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />Solving the field…</div>}
+        {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? 'Solving the field at every time step…' : 'Solving the field…'}</div>}
         {!f && !busy && !error && !blockReason && (
-          <p className="text-xs text-fg-muted">Solves steady conduction inside the part on a finite-volume grid (2D for thin plates, 3D for thick parts), using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots, gradients and the spreading resistance the lumped model leaves out.</p>
+          <p className="text-xs text-fg-muted">{isT
+            ? 'Solves the 2D field of the board over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.'
+            : 'Solves steady conduction inside the part on a finite-volume grid (2D for thin plates, 3D for thick parts), using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots, gradients and the spreading resistance the lumped model leaves out.'}</p>
         )}
         {f && (
           <div className={busy ? 'pointer-events-none opacity-60 transition-opacity' : ''} aria-busy={busy}>
             {fieldStale && (
-              <div className="mb-2 flex items-center gap-1.5 text-xs text-warn"><Icon.Warn size={12} />Field is from an earlier steady run or inputs: solve again to update. It is hidden on the canvas.</div>
+              <div className="mb-2 flex items-center gap-1.5 text-xs text-warn"><Icon.Warn size={12} />Field is from an earlier {f.analysis === 'transient' ? 'transient' : 'steady'} run or inputs: solve again to update.{f.analysis === 'transient' ? '' : ' It is hidden on the canvas.'}</div>
             )}
             <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs">
               <span className="font-medium text-fg">{f.name}</span>
-              <span className="tabular-nums text-fg-muted">{f.model === 'block' ? '3D · ' : ''}{(f.cells_3d ?? f.cells).join(' × ')} cells · {fmt(f.size_m[0] * 1e3, 1)} × {fmt(f.size_m[1] * 1e3, 1)} × {fmt(f.thickness_m * 1e3, 2)} mm</span>
+              <span className="tabular-nums text-fg-muted">{f.analysis === 'transient' ? 'transient · ' : ''}{f.model === 'block' ? '3D · ' : ''}{(f.cells_3d ?? f.cells).join(' × ')} cells · {fmt(f.size_m[0] * 1e3, 1)} × {fmt(f.size_m[1] * 1e3, 1)} × {fmt(f.thickness_m * 1e3, 2)} mm</span>
               <GridBadge f={f} />
-              {f.target.startsWith('component:') && f.plane_axes.join('') === 'xy' && (
+              {f.analysis === 'transient' && <TimeBadge f={f} />}
+              {f.analysis !== 'transient' && f.target.startsWith('component:') && f.plane_axes.join('') === 'xy' && (
                 <span className="ml-auto"><Toggle label="Show on canvas" checked={fieldOverlay} onChange={setFieldOverlay} disabled={fieldStale} /></span>
               )}
             </div>
-            {f.model === 'block' && f.slices ? <BlockViews f={f} /> : <FieldMap f={f} />}
-            {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
-            <FieldStats f={f} />
+            {f.analysis === 'transient' ? <TransientView f={f} /> : <>
+              {f.model === 'block' && f.slices ? <BlockViews f={f} /> : <FieldMap f={f} />}
+              {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
+              <FieldStats f={f} />
+            </>}
             {(f.warnings.length > 0 || f.notes.length > 0) && (
               <ul className="mt-3 space-y-1.5 text-xs">
                 {f.warnings.map((w) => <li key={w} className="flex gap-1.5 text-warn"><span className="mt-0.5 shrink-0"><Icon.Warn size={12} /></span><span>{w}</span></li>)}
@@ -270,6 +321,115 @@ function CoupledTemps({ f }: { f: SpatialResult }) {
         </p>
       )}
     </section>
+  )
+}
+
+function TimeBadge({ f }: { f: SpatialResult }) {
+  const e = f.time_convergence?.estimated_error_k
+  if (e == null) return null
+  const ok = e <= 0.5
+  return (
+    <span className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-px text-[11px] tabular-nums ${ok ? 'border-ok/40 text-ok' : 'border-warn/40 text-warn'}`}
+      title={`Difference from the same field stepped at ${fmt(f.time_convergence!.compared_step_s, 0)} s (backward Euler is first order: the difference estimates the error)`}>
+      {ok ? <Icon.Check size={10} /> : <Icon.Warn size={10} />}time-step error ≈ {fmtSig(e, 2)} K
+    </span>
+  )
+}
+
+/** Time unit for a run: seconds up to 10 min, then minutes, then hours. */
+function timeUnit(duration: number): { unit: string; k: number; digits: number } {
+  if (duration <= 600) return { unit: 's', k: 1, digits: 0 }
+  if (duration <= 7200) return { unit: 'min', k: 60, digits: 1 }
+  return { unit: 'h', k: 3600, digits: 2 }
+}
+
+function TransientView({ f }: { f: SpatialResult }) {
+  const frames = f.frames ?? []
+  const s = transientStats(f)
+  const tu = timeUnit(f.time?.duration_s ?? frames[frames.length - 1]?.time_s ?? 1)
+  const tfmt = (t: number) => `${fmt(t / tu.k, tu.digits)} ${tu.unit}`
+  const peakIdx = Math.max(0, frames.findIndex((x) => x.time_s === s.peak_time_s))
+  const [idx, setIdx] = useState(peakIdx)
+  const [playing, setPlaying] = useState(false)
+  useEffect(() => { setIdx(peakIdx); setPlaying(false) }, [f, peakIdx])
+  useEffect(() => {
+    if (!playing) return
+    const id = window.setInterval(() => setIdx((i) => {
+      if (i >= frames.length - 1) { setPlaying(false); return i }
+      return i + 1
+    }), 160)
+    return () => window.clearInterval(id)
+  }, [playing, frames.length])
+  const fr = frames[Math.min(idx, frames.length - 1)]
+  // one colour range for every frame, so frames compare
+  const lo = Math.min(...(f.series?.min_k ?? [s.min_k])), hi = Math.max(...(f.series?.max_k ?? [s.max_k]))
+  const view = useMemo<SpatialResult | null>(() => {
+    if (!fr) return null
+    let best = -Infinity, bi = 0, bj = 0
+    fr.temperature_k.forEach((row, j) => row.forEach((v, i) => { if (v !== null && v > best) { best = v; bi = i; bj = j } }))
+    return { ...f, temperature_k: fr.temperature_k,
+      stats: { ...f.stats, min_k: lo, max_k: hi, hotspot_m: [f.origin_m[0] + f.x_m[bi], f.origin_m[1] + f.y_m[bj]] } }
+  }, [f, fr, lo, hi])
+  if (!fr || !view) return <p className="text-xs text-fg-muted">No frames in this result.</p>
+  const times = f.times_s ?? []
+  const nearest = (t: number) => frames.reduce((b, x, k) => (Math.abs(x.time_s - t) < Math.abs(frames[b].time_s - t) ? k : b), 0)
+  const frMax = Math.max(...fr.temperature_k.flat().filter((v): v is number => v !== null))
+  const items: [string, string][] = [
+    ['Peak max', `${degC(s.max_k)} °C at ${tfmt(s.peak_time_s)}`],
+    ['Lumped at peak', `${degC(s.lumped_temperature_k)} °C (plate mean ${s.mean_k - s.lumped_temperature_k >= 0 ? '+' : ''}${fmt(s.mean_k - s.lumped_temperature_k, 2)} K)`],
+    ['Final max / mean', `${degC(s.final_max_k)} / ${degC(s.final_mean_k)} °C`],
+    ['Largest mean − lumped', `${s.max_mean_minus_lumped_k >= 0 ? '+' : ''}${fmt(s.max_mean_minus_lumped_k, 2)} K at ${tfmt(s.max_deviation_time_s)}`],
+    ['Time steps', `${f.time!.field_steps} × ${fmt(f.time!.field_step_s, f.time!.field_step_s < 1 ? 2 : 0)} s${f.time!.field_step_s > f.time!.lumped_step_s ? ` (lumped ${fmt(f.time!.lumped_step_s, f.time!.lumped_step_s < 1 ? 2 : 0)} s)` : ''}`],
+    ['Energy balance', `${s.energy_balance_error.toExponential(1)} rel. (worst step)`],
+  ]
+  return (
+    <div>
+      <div className="mb-1.5 flex flex-wrap items-center gap-2">
+        <Button size="sm" icon={playing ? <Icon.Pause size={11} /> : <Icon.Play size={11} />}
+          onClick={() => { if (!playing && idx >= frames.length - 1) setIdx(0); setPlaying(!playing) }}
+          title={playing ? 'Pause' : 'Play the field over time'}>{playing ? 'Pause' : 'Play'}</Button>
+        <input type="range" min={0} max={frames.length - 1} step={1} value={idx} aria-label="Time"
+          aria-valuetext={`t = ${tfmt(fr.time_s)}, plate max ${degC(frMax)} °C`}
+          onChange={(e) => { setPlaying(false); setIdx(Number(e.target.value)) }}
+          className="h-1.5 min-w-[120px] flex-1 cursor-pointer accent-[var(--color-accent)]" />
+        <span className="w-[150px] text-right text-[11px] tabular-nums text-fg"><b className="font-medium">t = {tfmt(fr.time_s)}</b><span className="text-fg-muted"> · max {degC(frMax)} °C</span></span>
+        <Button size="sm" variant="ghost" onClick={() => { setPlaying(false); setIdx(peakIdx) }} disabled={idx === peakIdx} title="Show the time of the peak temperature">Peak</Button>
+      </div>
+      <FieldMap f={view} />
+      <p className="mt-0.5 text-[11px] text-fg-subtle">{frames.length} stored frames · one colour range for all times ({degC(lo)}–{degC(hi)} °C) · the ring marks the hottest cell at this time.</p>
+      <div className="mt-3">
+        <LineChart x={times.map((t) => t / tu.k)} xLabel="Time" xUnit={tu.unit} yLabel="Temperature" yUnit="°C" height={200}
+          xFormat={(v) => fmt(v, Number.isInteger(Math.round(v * 1e6) / 1e6) ? 0 : 1)} cursorX={fr.time_s / tu.k} onPick={(i) => { setPlaying(false); setIdx(nearest(times[i])) }}
+          series={[
+            { label: 'Plate max', values: (f.series?.max_k ?? []).map((v) => v - C0), color: 'var(--color-danger)' },
+            { label: 'Plate mean', values: (f.series?.mean_k ?? []).map((v) => v - C0), color: 'var(--color-accent)' },
+            { label: 'Lumped node', values: (f.series?.lumped_k ?? []).map((v) => v - C0), color: 'var(--color-fg-muted)', dashed: true },
+          ]} />
+        <p className="mt-0.5 text-[11px] text-fg-subtle">Click the chart to show that time on the map.</p>
+      </div>
+      <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs @xl:grid-cols-3">
+        {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-fg-muted">{k}</dt><dd className="truncate tabular-nums text-fg" title={v}>{v}</dd></div>)}
+      </dl>
+      {f.footprints.length > 0 && (
+        <table className="mt-3 w-full text-xs tabular-nums">
+          <thead className="text-fg-muted"><tr>{['Footprint', 'Peak max', 'at', 'Peak mean', 'At this time'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+          <tbody>
+            {transientFootprints(f).map((p) => {
+              const k = times.findIndex((t) => t === fr.time_s)
+              return (
+                <tr key={p.ref}>
+                  <td className="border-b border-line px-2 py-1 text-fg">{p.name}<span className="ml-1 text-fg-subtle" title={p.coupling === 'heat_flow' ? 'Lumped heat flow imposed over the footprint' : 'Held at the lumped temperature of this part'}>{p.coupling === 'heat_flow' ? 'flux' : 'temp.'}</span></td>
+                  <td className="border-b border-line px-2 py-1 text-right">{degC(p.peak_max_k)} °C</td>
+                  <td className="border-b border-line px-2 py-1 text-right">{tfmt(p.peak_time_s)}</td>
+                  <td className="border-b border-line px-2 py-1 text-right">{degC(p.peak_mean_k)} °C</td>
+                  <td className="border-b border-line px-2 py-1 text-right">{k >= 0 ? `${degC(p.mean_k[k])} °C mean` : '—'}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      )}
+    </div>
   )
 }
 

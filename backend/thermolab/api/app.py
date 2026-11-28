@@ -18,6 +18,7 @@ from ..demo import advanced_cooling_project, demo_project
 from ..engine.enclosure import validate
 from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
 from ..engine.spatial import SpatialError, coupled_spatial_analysis, spatial_analysis, spatial_targets
+from ..engine.spatial_transient import transient_spatial_analysis
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
 from ..report import render_report
@@ -233,6 +234,8 @@ class SpatialRequest(BaseModel):
     layers: list[LayerSpec] = Field(default_factory=list, max_length=8)
     heat_area_fraction: float = Field(1.0, gt=0, le=1)
     max_cells: int | None = Field(None, ge=1000, le=150_000)  # 3D block: cell budget (the grid fills it)
+    analysis: Literal["steady", "transient"] = "steady"
+    field_steps: int = Field(300, ge=50, le=1200)  # transient: most field time steps
     label: str | None = None
 
 
@@ -247,6 +250,8 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
     converged and current (same input hash as the saved project), otherwise 409: a field built on stale
     boundary conditions would be presented as a result of the current design."""
     p = _get(pid)
+    if body.analysis == "transient":
+        return await _transient_spatial_run(pid, p, body)
     base = next((r for r in store.list_runs(pid) if r["type"] == "steady"), None)
     if base is None or base["result"]["status"] != "converged":
         raise HTTPException(409, "Run a converged steady-state analysis first; the spatial model takes its "
@@ -278,6 +283,41 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
     run = {
         "id": new_id("run"), "project_id": pid, "type": "spatial", "created_at": _now(),
         "label": body.label or f"Field #{1 + sum(r['type'] == 'spatial' for r in existing)} · {result['name']}",
+        "input_hash": h, "engine_version": ENGINE_VERSION, "base_run_id": base["id"],
+        "request": body.model_dump(), "project_snapshot": p.model_dump(mode="json"), "result": result,
+    }
+    store.save_run(pid, run)
+    return run
+
+
+async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
+    """Transient 2D field of a board or plate, co-stepped with the lumped transient. The latest transient run must
+    be converged and current: the field is presented alongside it and must describe the same design."""
+    base = next((r for r in store.list_runs(pid) if r["type"] == "transient"), None)
+    if base is None or base["result"]["status"] != "converged":
+        raise HTTPException(409, "Run a converged transient analysis first; the transient field follows it step by "
+                                 "step.")
+    h = input_hash(p)
+    if base["input_hash"] != h:
+        raise HTTPException(409, "The latest transient run is out of date with the saved project. Re-run the "
+                                 "transient analysis first.")
+    if body.coupling == "two_way" or body.model == "block" or body.layers or body.heat_area_fraction < 1:
+        raise HTTPException(422, "transient fields use the one-way 2D plate model only")
+    try:
+        result = await run_in_threadpool(transient_spatial_analysis, p, body.target, body.cells_long,
+                                         body.k_inplane_w_mk, body.field_steps)
+    except SpatialError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    result["base_run_id"] = base["id"]
+    result["input_hash"] = h
+    result["coupling"] = {"mode": "one_way"}
+    result["summary"] = {"target": result["target"], "name": result["name"], "model": "plate", "analysis": "transient",
+                         "coupling": "one_way", "max_temperature_k": result["stats"]["max_k"],
+                         "peak_time_s": result["stats"]["peak_time_s"], "cells": result["cells"]}
+    existing = store.list_runs(pid)
+    run = {
+        "id": new_id("run"), "project_id": pid, "type": "spatial", "created_at": _now(),
+        "label": body.label or f"Transient field #{1 + sum(r['type'] == 'spatial' for r in existing)} · {result['name']}",
         "input_hash": h, "engine_version": ENGINE_VERSION, "base_run_id": base["id"],
         "request": body.model_dump(), "project_snapshot": p.model_dump(mode="json"), "result": result,
     }

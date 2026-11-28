@@ -88,6 +88,15 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
     - Add layer: a select of typical-property presets. A footnote says thicknesses come from the package drawing.
     - Heated area: % field with the hint "Centred patch, same aspect ratio as the face".
 - **Cut-outs** (removed cells): transparent in the field image over a `bg` diagonal hatch, so a hole never reads as a cold temperature. The map legend adds a hatched "cut-out" swatch, and the probe reads "cut-out" there.
+- **Transient field** (boards and plates):
+  - **Analysis**: a Steady / Transient segmented control, shown only for parts the plate model applies to. In transient mode the Model control is replaced by **Time steps (max)** (150 · 300 · 600), the grid presets are 40 / 60 / 100 cells, coupling reads "One-way only" (tooltip: two-way applies to steady fields), and the button reads **Solve over time**.
+  - **Blocked**: no current, converged transient run gives a `warn` notice with a **Run transient** button; Solve is disabled with the reason.
+  - **Solving**: spinner with "Solving the field at every time step…".
+  - **Player**: Play/Pause button (label changes; no `aria-pressed`), a range slider with `aria-valuetext` ("t = 11.4 min, plate max 114.6 °C"), a readout of the time and plate max, and a ghost **Peak** button (disabled at the peak). Playback stops at the last frame; Play from the end restarts.
+  - **Map**: one colour range for all frames (the run's min–max), so frames compare. The hot-spot ring follows the hottest cell of the frame shown.
+  - **Chart**: plate max (`danger`), plate mean (`accent`) and the lumped node (`fg-muted`, dashed) vs time, with an `accent` cursor at the frame shown. Clicking the chart seeks the map. The time unit follows the run length: s up to 10 min, min up to 2 h, then h.
+  - **Badges**: grid error and **time-step error**, each `ok` at ≤ 0.5 K, otherwise `warn` with a matching warning line.
+  - Transient fields are not drawn on the canvas, which has no single time to show.
 - **Coupling control**:
   - A segmented One-way / Two-way control. Heat-sink bases show "One-way only" with a tooltip explaining why.
   - The primary button reads "Solve coupled" in two-way mode.
@@ -122,5 +131,7 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — A spatial field is shown only when it was solved from the steady run on screen and the inputs are unchanged (spec §7.3). Fields are never interpolated from lumped nodes.
 - 2026-11-28 — Internal layers and the heated patch are sub-model inputs stored with the spatial run request, not component properties. Rationale: they are a refinement study of one part; keeping them out of the project leaves the steady input hash and every other result unchanged.
 - 2026-11-28 — Cut-outs are component geometry (stored with the part and part of the input hash), not a sub-model input. Rationale: they change the lumped areas and mass, so every result depends on them. Empty lists are dropped from the hash so older runs stay current.
+- 2026-11-28 — Transient fields re-solve the lumped transient and step with it, instead of interpolating stored output samples. Rationale: the boundary data then matches the lumped model exactly at every step, and with k → ∞ the field reproduces the lumped curve.
+- 2026-11-28 — A transient field is never shown on the canvas. Rationale: the canvas shows one state of the design; a frame from a time series there would read as the steady result.
 - 2026-11-28 — Removed cells are shown as hatched openings, never coloured. Rationale: a hole has no temperature; colouring it with the scale's low end would read as a cold spot.
 - 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.

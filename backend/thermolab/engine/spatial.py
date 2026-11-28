@@ -142,6 +142,15 @@ def _clip_rect(x0, x1, y0, y1, lx, ly):
 
 # ------------------------------------------------------------------------------------------
 def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
+    pp, footprints, node, name, origin, assumptions = _component_problem(project, steady, T, labels, cid, cells_long,
+                                                                         k_override)
+    return _finish(pp, footprints, node, name, T, ("x", "y"), origin, assumptions)
+
+
+def _component_problem(project, steady, T, labels, cid, cells_long, k_override, power_w=None, solid=None):
+    """Plate problem of a board / plate from a lumped state (`steady`-shaped: edges with conductance, heat flow and
+    calc; `T` node temperatures). `power_w` overrides the part's own power (transient schedules); `solid` reuses a
+    precomputed solid-fraction field."""
     P = next((c for c in project.components if c.id == cid), None)
     if P is None:
         raise SpatialError(f"component '{cid}' not found")
@@ -154,7 +163,7 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
     m = resolve_materials(project)[P.material_id]
     kfn, kdep = _k_fn(m, k_override)
     cell_area = lx * ly / (nx * ny)
-    solid = outline.solid_fraction(P, nx, ny)
+    solid = outline.solid_fraction(P, nx, ny) if solid is None else solid
     act = solid >= 0.5  # cells at least half solid carry the plate; the rest are cut out
     actf = act.astype(float)
     area = float(act.sum() * cell_area)  # plate area on the grid
@@ -241,7 +250,8 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
         if G > 0:
             loads.append(fv2d.Load(e["label"], actf * G / area, T[other]))
             uniform_named.append(e["label"])
-    src = actf * P.power_w / area
+    power = P.power_w if power_w is None else power_w
+    src = actf * power / area
     for f in footprints:
         if f["coupling"] == "heat_flow":
             src = src + f["lumped_heat_in_w"] * f["mask"] / (f["mask"].sum() * cell_area)
@@ -273,7 +283,7 @@ def _component_plate(project, steady, T, labels, cid, cells_long, k_override):
     if uniform_named:
         assumptions.append("Connections without a defined location are spread uniformly over the plate: "
                            + "; ".join(uniform_named) + ".")
-    return _finish(pp, footprints, node, P.name, T, ("x", "y"), (lo[0], lo[1]), assumptions)
+    return pp, footprints, node, P.name, (lo[0], lo[1]), assumptions
 
 
 # ------------------------------------------------------------------------------------------

@@ -340,6 +340,7 @@ export const Icon = {
   Undo: (p: IP) => <S {...p}><path d="M5 3 2 6l3 3" /><path d="M2 6h8a4 4 0 0 1 0 8H7" /></S>,
   Redo: (p: IP) => <S {...p}><path d="m11 3 3 3-3 3" /><path d="M14 6H6a4 4 0 0 0 0 8h3" /></S>,
   Play: (p: IP) => <S {...p}><path d="M4.5 2.8v10.4L13 8z" fill="currentColor" stroke="none" /></S>,
+  Pause: (p: IP) => <S {...p}><path d="M5 3v10M11 3v10" strokeWidth={2.2} /></S>,
   Wave: (p: IP) => <S {...p}><path d="M1.5 12c2-6 3.5-8 5-8s2 4 3.5 4 2.5-3 4.5-5" /></S>,
   Plus: (p: IP) => <S {...p}><path d="M8 3v10M3 8h10" /></S>,
   Trash: (p: IP) => <S {...p}><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5" /></S>,

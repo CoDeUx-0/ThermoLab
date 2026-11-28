@@ -129,9 +129,13 @@ export function LegendItem({ swatch, label }: { swatch: ReactNode; label: string
 // ---------------------------------------------------------------------------------------
 export interface LineSeries { label: string; values: number[]; color?: string; dashed?: boolean }
 
-export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, height = 240, xFormat = (v) => fmt(v, 0), yFormat = (v) => fmt(v, 1), hLines = [] }: {
+export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, height = 240, xFormat = (v) => fmt(v, 0), yFormat = (v) => fmt(v, 1), hLines = [], cursorX, onPick }: {
   x: number[]; series: LineSeries[]; xLabel: string; yLabel: string; xUnit: string; yUnit: string; logY?: boolean; height?: number
   xFormat?: (v: number) => string; yFormat?: (v: number) => string; hLines?: { y: number; label: string; color: string }[]
+  /** x of a persistent cursor (e.g. the time shown elsewhere) */
+  cursorX?: number
+  /** click: index of the nearest x */
+  onPick?: (i: number) => void
 }) {
   const [ref, W] = useWidth<HTMLDivElement>()
   const L = 52, R = 14, T = 10, B = 38
@@ -160,7 +164,8 @@ export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, heigh
 
   return (
     <div ref={ref} className="relative">
-      <svg width={W} height={height} onPointerMove={onMove} onPointerLeave={() => setHi(null)} role="img" aria-label={`${yLabel} versus ${xLabel}`}>
+      <svg width={W} height={height} onPointerMove={onMove} onPointerLeave={() => setHi(null)} role="img" aria-label={`${yLabel} versus ${xLabel}`}
+        onClick={onPick ? () => { if (hi !== null) onPick(hi) } : undefined} style={onPick ? { cursor: 'pointer' } : undefined}>
         {yt.map((t) => (
           <g key={t}>
             <line x1={L} x2={W - R} y1={sy(t)} y2={sy(t)} stroke="#262b33" />
@@ -182,13 +187,16 @@ export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, heigh
         ))}
         {series.map((s, i) => {
           const pts = s.values.map((v, k) => (Number.isFinite(v) && (!logY || v > 0) ? `${sx(x[k]).toFixed(1)},${sy(v).toFixed(1)}` : null)).filter(Boolean).join(' ')
-          return <polyline key={s.label} fill="none" stroke={s.color ?? SERIES_COLORS[i % SERIES_COLORS.length]} strokeWidth={1.6} strokeDasharray={s.dashed ? '4 3' : undefined} points={pts} />
+          return <polyline key={s.label} fill="none" style={{ stroke: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length] }} strokeWidth={1.6} strokeDasharray={s.dashed ? '4 3' : undefined} points={pts} />
         })}
+        {cursorX !== undefined && (
+          <line x1={sx(cursorX)} x2={sx(cursorX)} y1={T} y2={height - B} strokeWidth={1.25} pointerEvents="none" style={{ stroke: 'var(--color-accent)' }} />
+        )}
         {hi !== null && (
           <g pointerEvents="none">
             <line x1={sx(x[hi])} x2={sx(x[hi])} y1={T} y2={height - B} stroke="#5b6170" />
             {series.map((s, i) => Number.isFinite(s.values[hi]) && (!logY || s.values[hi] > 0) && (
-              <circle key={s.label} cx={sx(x[hi])} cy={sy(s.values[hi])} r={3} fill={s.color ?? SERIES_COLORS[i % SERIES_COLORS.length]} />
+              <circle key={s.label} cx={sx(x[hi])} cy={sy(s.values[hi])} r={3} style={{ fill: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length] }} />
             ))}
           </g>
         )}
@@ -209,7 +217,7 @@ export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, heigh
       <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-muted">
         {series.map((s, i) => (
           <span key={s.label} className="flex items-center gap-1.5">
-            <svg width="14" height="4" aria-hidden><line x1="0" y1="2" x2="14" y2="2" stroke={s.color ?? SERIES_COLORS[i % SERIES_COLORS.length]} strokeWidth="2" strokeDasharray={s.dashed ? '3 2' : undefined} /></svg>
+            <svg width="14" height="4" aria-hidden><line x1="0" y1="2" x2="14" y2="2" style={{ stroke: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length] }} strokeWidth="2" strokeDasharray={s.dashed ? '3 2' : undefined} /></svg>
             {s.label}
           </span>
         ))}

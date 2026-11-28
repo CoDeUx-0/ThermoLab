@@ -295,7 +295,30 @@ export interface SpatialResult {
   base_run_id: string
   input_hash: string
   coupling?: SpatialCoupling
+  /** absent = steady. Transient: `temperature_k` and `stats` describe the time of the peak; footprints are
+   * TransientFootprint (read them through transientFootprints) */
+  analysis?: 'steady' | 'transient'
+  time?: { duration_s: number; lumped_step_s: number; field_step_s: number; field_steps: number; lumped_steps: number }
+  times_s?: number[]
+  series?: { max_k: number[]; mean_k: number[]; min_k: number[]; lumped_k: number[]; power_w: number[] }
+  frames?: { time_s: number; temperature_k: (number | null)[][] }[]
+  time_convergence?: { compared_step_s: number; estimated_error_k: number | null }
 }
+
+/** Extra statistics of a transient field (on `stats`). */
+export interface TransientFieldStats {
+  peak_time_s: number; final_max_k: number; final_mean_k: number; final_lumped_k: number
+  max_mean_minus_lumped_k: number; max_deviation_time_s: number
+}
+
+export interface TransientFootprint {
+  name: string; ref: string; side?: 'top' | 'bottom'; coupling: 'heat_flow' | 'temperature'; contact_area_m2: number
+  peak_max_k: number; peak_time_s: number; peak_mean_k: number; final_mean_k: number; mean_k: number[]
+  rect_m: [number, number, number, number]
+}
+
+export const transientFootprints = (f: SpatialResult) => f.footprints as unknown as TransientFootprint[]
+export const transientStats = (f: SpatialResult) => f.stats as SpatialResult['stats'] & TransientFieldStats
 
 export interface SpatialCoupling {
   mode: 'one_way' | 'two_way'
@@ -315,6 +338,9 @@ export interface SpatialRequest {
   layers?: LayerSpec[]; heat_area_fraction?: number
   /** 3D block: cell budget the grid fills */
   max_cells?: number | null
+  analysis?: 'steady' | 'transient'
+  /** transient: most field time steps */
+  field_steps?: number
 }
 
 export type AnyResult = SteadyResult | TransientResult | SpatialResult

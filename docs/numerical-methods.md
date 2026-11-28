@@ -139,7 +139,33 @@ A component can carry through-thickness cut-outs: round holes or rectangles (slo
 
 **Not supported:** the 3D block model (cut-out parts offer the plate model only), cut-outs that do not go through the part, and arbitrary polygons. A Gmsh / scikit-fem path stays the route for curved outlines that the staircase mask does not resolve.
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`)
+### 2.5 Transient fields (`fv2d.step_plate`, `spatial_transient.py`)
+
+The transient field of a board or plate solves
+
+    ρ c_p t ∂T/∂t = ∇·(k t ∇T) − Σ g_j(t) (T − T_j(t)) + q″(t)
+
+on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/Δt Tⁿ.
+
+**Co-stepping with the lumped run.** The field is not driven by stored output samples.
+
+- The lumped network is re-solved with the project's transient settings, through a per-step hook in the transient solver. The stored transient run must be converged and current (409 otherwise), so both describe the same design.
+- After each lumped step, the plate problem is rebuilt from that step's lumped state with the same builder as the steady sub-model: footprints, per-face convection rescaled to the lumped areas, uniform connections, cut-out walls, and the part's own power at that time (power schedules included).
+- Heat capacity is ρ c_p t per unit area, scaled so the plate total equals the lumped node capacitance. The initial field is uniform at the lumped initial temperature.
+- Each footprint's coupling (imposed heat flow vs held temperature) is decided per step, since the direction of heat flow can change during a run.
+
+**Long runs.** The field steps every m lumped steps, with m chosen so there are at most 150 / 300 / 600 field steps (user choice), and the boundary data taken at the end of each field step. With m = 1 and k → ∞ the field reproduces the lumped history exactly.
+
+**Error estimates, both reported.**
+
+- Grid: the same run on half the cells in each direction, at every step (Richardson, second order: difference / 3).
+- Time step: the same grid stepped at 2 m lumped steps. Backward Euler is first order, so the difference estimates the error of the finer run.
+
+**Outputs.** Up to 41 stored frames (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
+
+**Not covered.** Heat-sink bases, 3D blocks and two-way coupling remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
+
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -174,6 +200,12 @@ A component can carry through-thickness cut-outs: round holes or rectangles (slo
 | Cut-out geometry | Exact area, wall lengths and hole perimeter | Area within 1e-4, walls within 1e-3 |
 | Sub-model with cut-outs, k → ∞ | Lumped temperature | Mean within 0.02 K, span < 0.01 K |
 | Split part; invalid or > 95 % removing cut-outs | Must be rejected | Solver error / `invalid_cutout` validation issue |
+| Transient: uniform plate, exchange g | Exact backward-Euler decay (T₀ − T∞)/(1 + gΔt/c)ⁿ | Exact to 1e-9 |
+| Transient: decaying sin·sin mode, fixed edges | Heat equation, exp(−απ²(1/Lx² + 1/Ly²)t) | Error 0.75 → 0.19 → 0.048 % of the amplitude (ratios 3.9, 4.0 with Δt ∝ Δx²) |
+| Transient step with cut-outs | Energy: source − outflow = stored | Exact to 1e-8 |
+| Transient field with k → ∞, same step | Lumped transient history | Within 1e-4 K over a 16 K rise; lumped history identical to the stored run |
+| Transient run to steady state | Steady sub-model field | Within 5e-5 K |
+| Demo transient field | Energy balance per step | < 1e-8 (observed 5e-12) |
 
 ## 4. Integration study: FEA and CFD engines
 
@@ -203,5 +235,5 @@ ThermoLab should not rebuild general 3D FEM or CFD solvers. The table below show
 1. ~~Two-way coupling~~: done (§2.2).
 1. ~~3D blocks for thick parts~~: done (§2.3).
 2. ~~Non-rectangular plates and cut-outs~~: done on a masked FV grid (§2.4). Curved outlines beyond the staircase mask would still need a Gmsh mesh.
-3. **Transient fields.** Backward Euler on the same FV operator, driven by the stored transient run.
+3. ~~Transient fields~~: done for boards and plates (§2.5). Heat-sink bases and 3D blocks could follow on the same pattern.
 4. **Several plates coupled at once** (e.g. a board and the sink base together).

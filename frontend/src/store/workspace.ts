@@ -239,7 +239,10 @@ export function useStale(kind: 'steady' | 'transient' | 'spatial' = 'steady'): b
   return useWS((s) => {
     const run = kind === 'steady' ? s.steady : kind === 'transient' ? s.transient : s.spatial
     if (!run) return false
-    if (kind === 'spatial' && s.steady && run.base_run_id !== s.steady.id) return true
+    if (kind === 'spatial') { // a field belongs to the steady or transient run it was solved from
+      const base = (run.result as SpatialResult).analysis === 'transient' ? s.transient : s.steady
+      if (base && run.base_run_id !== base.id) return true
+    }
     return s.saveState !== 'saved' || s.serverHash !== run.input_hash
   })
 }
@@ -248,7 +251,8 @@ export function useStale(kind: 'steady' | 'transient' | 'spatial' = 'steady'): b
 export function useCurrentField(): SpatialResult | null {
   const spatial = useWS((s) => s.spatial)
   const stale = useStale('spatial')
-  return spatial && !stale && spatial.result.status === 'converged' ? spatial.result : null
+  // the canvas shows steady fields only; a transient field has no single time to show
+  return spatial && !stale && spatial.result.status === 'converged' && spatial.result.analysis !== 'transient' ? spatial.result : null
 }
 
 export function useMaterials(): Material[] {

@@ -239,6 +239,56 @@ def solve_plate(pp: PlateProblem, tol_k: float = 1e-6, max_iter: int = 50, initi
     )
 
 
+@dataclass
+class PlateStep:
+    T: np.ndarray  # (ny, nx) kelvin, NaN in removed cells
+    load_heat_w: dict[str, float]
+    edge_heat_w: dict[str, float]
+    hole_heat_w: float
+    source_w: float
+    stored_w: float  # rate of change of stored energy over the step, sum C (T - T_old) / h
+
+
+def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray, h: float) -> PlateStep:
+    """One backward-Euler step of the transient plate equation
+
+        rho c t dT/dt = div(k t grad T) - sum_j g_j (T - T_j) + q''
+
+    with per-cell heat capacity `capacitance_j_k` (J/K, shape ny x nx) and step h (s):
+    (A + C/h) T = b + C/h T_old, all boundary data taken at the end of the step. k(T) is evaluated at T_old
+    (lagged one step, so each step is a single linear solve). The discrete energy balance
+    source - outflow = stored holds to round-off."""
+    errs = validate_problem(pp)
+    if errs:
+        raise ValueError("; ".join(errs))
+    if not h > 0:
+        raise ValueError("time step must be positive")
+    act = _act(pp)
+    To = np.where(act, T_old, 0.0)
+    k = pp.conductivity(np.where(act, T_old, np.nanmean(T_old[act])))
+    A, b, edge_g, hole_g = _assemble(pp, k)
+    C = np.where(act, capacitance_j_k, 0.0)
+    M = A + sp.diags((C / h).ravel())
+    rhs = b + (C / h * To).ravel()
+    # direct solve (energy balance to round-off); large grids: Jacobi-preconditioned CG warm-started from T_old
+    # (symmetric positive definite, weighted by C/h), with the direct solve as the fallback
+    x, info = None, 1
+    if pp.nx * pp.ny > 20_000:
+        x, info = spla.cg(M, rhs, x0=To.ravel(), rtol=1e-12, atol=0.0, maxiter=4000, M=sp.diags(1.0 / M.diagonal()))
+    T = (x if info == 0 else spla.spsolve(M.tocsc(), rhs)).reshape(pp.ny, pp.nx)
+    area = pp.lx * pp.ly / (pp.nx * pp.ny)
+    load_heat = {ld.name: float(np.sum(ld.g * area * act * (T - ld.temperature_k))) for ld in pp.loads}
+    edge_heat = {}
+    for side, g in edge_g.items():
+        sl = {"w": T[:, 0], "e": T[:, -1], "s": T[0, :], "n": T[-1, :]}[side]
+        edge_heat[side] = float(np.sum(g * (sl - pp.edges[side].temperature_k)))
+    hole = float(np.sum(hole_g * (T - pp.hole_temperature_k))) if hole_g.any() else 0.0
+    q = float(np.sum(pp.source_w_m2 * act) * area) if pp.source_w_m2 is not None else 0.0
+    stored = float(np.sum(C * (T - To)) / h)
+    return PlateStep(T=np.where(act, T, np.nan), load_heat_w=load_heat, edge_heat_w=edge_heat, hole_heat_w=hole,
+                     source_w=q, stored_w=stored)
+
+
 def wall_faces(active: np.ndarray) -> tuple[int, int]:
     """Number of hole-wall faces normal to x and to y (active cell next to a removed cell, inside the grid)."""
     a = active.astype(bool)
