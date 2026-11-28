@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from ..demo import advanced_cooling_project, demo_project
 from ..engine.enclosure import validate
 from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
-from ..engine.spatial import SpatialError, spatial_analysis, spatial_targets
+from ..engine.spatial import SpatialError, coupled_spatial_analysis, spatial_analysis, spatial_targets
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
 from ..report import render_report
@@ -220,6 +220,7 @@ class SpatialRequest(BaseModel):
     target: str
     cells_long: int = Field(100, ge=8, le=400)
     k_inplane_w_mk: float | None = Field(None, gt=0)
+    coupling: Literal["one_way", "two_way"] = "one_way"
     label: str | None = None
 
 
@@ -243,13 +244,14 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
         raise HTTPException(409, "The latest steady run is out of date with the saved project. Re-run the steady "
                                  "analysis first.")
     try:
-        result = await run_in_threadpool(spatial_analysis, p, base["result"], body.target, body.cells_long,
-                                         body.k_inplane_w_mk)
+        fn = coupled_spatial_analysis if body.coupling == "two_way" else spatial_analysis
+        result = await run_in_threadpool(fn, p, base["result"], body.target, body.cells_long, body.k_inplane_w_mk)
     except SpatialError as exc:
         raise HTTPException(422, str(exc)) from exc
     result["base_run_id"] = base["id"]
     result["input_hash"] = h
-    result["summary"] = {"target": result["target"], "name": result["name"],
+    result.setdefault("coupling", {"mode": "one_way"})
+    result["summary"] = {"target": result["target"], "name": result["name"], "coupling": result["coupling"]["mode"],
                          "max_temperature_k": result["stats"]["max_k"], "cells": result["cells"]}
     existing = store.list_runs(pid)
     run = {

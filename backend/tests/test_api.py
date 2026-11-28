@@ -117,6 +117,11 @@ def test_spatial_run_requires_current_converged_steady_run(client):
     assert len(field["temperature_k"]) == field["cells"][1] and len(field["temperature_k"][0]) == field["cells"][0]
     listed = client.get(f"/api/projects/{pid}/runs").json()
     assert listed[0]["type"] == "spatial" and listed[0]["summary"]["target"] == "component:pcb"
+    two = client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"}).json()
+    assert two["result"]["coupling"]["mode"] == "two_way" and two["result"]["coupling"]["converged"]
+    rep2 = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": two["id"]})
+    assert "Two-way coupling" in rep2.text
+    assert client.post(f"/api/projects/{pid}/spatial", json={"target": "heatsink:hs_cpu", "coupling": "two_way"}).status_code == 422
     # bad requests
     assert client.post(f"/api/projects/{pid}/spatial", json={"target": "component:nope"}).status_code == 422
     assert client.post(f"/api/projects/{pid}/spatial", json={**body, "cells_long": 4}).status_code == 422

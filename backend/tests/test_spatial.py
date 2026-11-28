@@ -102,3 +102,47 @@ def test_invalid_requests(solved):
     if thick is not None:
         with pytest.raises(SpatialError, match="plate-like"):
             spatial_analysis(p, r, f"component:{thick.id}")
+
+
+# ---- two-way coupling ------------------------------------------------------------------
+from thermolab.engine.spatial import coupled_spatial_analysis  # noqa: E402
+
+
+def test_two_way_coupling_converges_to_a_consistent_state(solved):
+    """At the fixed point each feeding part's case temperature equals the resolved footprint mean plus
+    Q/G of its connection (to within the plate-mean vs lumped-node offset)."""
+    p, r = solved
+    f = coupled_spatial_analysis(p, r, "component:pcb", 100)
+    c = f["coupling"]
+    assert c["converged"] and c["iterations"] <= 6
+    assert c["summary"]["energy_balance_error"] < 1e-6
+    G = {e["id"]: e["conductance_w_k"] for e in r["edges"]}
+    comps = {x["id"]: x for x in c["components"]}
+    fps = {x["ref"]: x for x in f["footprints"]}
+    offset = abs(f["stats"]["mean_minus_lumped_k"])
+    for cid, eid in (("cpu", "conn:c_cpu_pcb"), ("vrm", "conn:c_vrm_pcb")):
+        comp = next(x for x in p.components if x.id == cid)
+        case = comps[cid]["coupled_k"] - comp.power_w * comp.junction_to_case_k_w
+        fp = fps[f"component:{cid}"]
+        assert case == pytest.approx(fp["mean_temperature_k"] + fp["heat_in_w"] / G[eid], abs=offset + 0.05)
+    # spreading makes the board path worse: feeding parts get hotter, less heat goes into the board
+    assert comps["cpu"]["delta_k"] > 1.0 and comps["vrm"]["delta_k"] > 1.0
+    for e in c["edges"]:
+        assert e["added_resistance_k_w"] > 0 and e["coupled_heat_w"] < e["lumped_heat_w"]
+    assert not any("between 0 and" in n for n in f["notes"])
+
+
+def test_two_way_coupling_vanishes_in_the_isothermal_limit_and_shrinks_with_k(solved):
+    p, r = solved
+    iso = coupled_spatial_analysis(p, r, "component:pcb", 40, k_inplane_w_mk=1e7)
+    assert max(abs(x["delta_k"]) for x in iso["coupling"]["components"]) < 0.01
+    lo = coupled_spatial_analysis(p, r, "component:pcb", 60, k_inplane_w_mk=20.0)
+    hi = coupled_spatial_analysis(p, r, "component:pcb", 60, k_inplane_w_mk=80.0)
+    d = lambda f: next(x["delta_k"] for x in f["coupling"]["components"] if x["id"] == "cpu")
+    assert 0 < d(hi) < d(lo)
+
+
+def test_two_way_coupling_rejects_heat_sink_bases(solved):
+    p, r = solved
+    with pytest.raises(SpatialError, match="Lee"):
+        coupled_spatial_analysis(p, r, "heatsink:hs_cpu")

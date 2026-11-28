@@ -387,3 +387,98 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
         "grid_convergence": grid,
         "assumptions": assumptions, "warnings": warnings, "notes": notes,
     }
+
+
+# ------------------------------------------------------------------------------------------
+def coupled_spatial_analysis(project: Project, steady: dict, target: str, cells_long: int = 100,
+                             k_inplane_w_mk: float | None = None, tol: float = 0.01, max_iter: int = 12) -> dict:
+    """Two-way coupling: the resolved spreading resistance under each part that feeds heat into the
+    plate is added in series with that part's lumped connection; network and field are re-solved until
+    the footprint heat flows change by less than `tol` (relative). The stored steady run is not changed:
+    the corrected network temperatures are reported inside the spatial result."""
+    from .runner import run_steady  # local import: runner imports nothing from here, avoid a cycle at load
+
+    if not target.startswith("component:"):
+        raise SpatialError("two-way coupling applies to boards and plates; a heat-sink base already carries a "
+                           "spreading resistance (Lee et al. 1995) in the network")
+    base = steady
+    field = spatial_analysis(project, steady, target, cells_long, k_inplane_w_mk)
+    extra: dict[str, float] = {}
+    history = []
+    converged = False
+    cur = steady
+    prev_q: dict[str, float] = {}
+    for it in range(1, max_iter + 1):
+        fps = {f["ref"]: f for f in field["footprints"] if f["coupling"] == "heat_flow"}
+        edge_of = _footprint_edges(cur, target, fps)
+        q = {e: fps[r]["heat_in_w"] for r, e in edge_of.items()}
+        change = max((abs(q[e] - prev_q[e]) / max(abs(q[e]), 1e-9) for e in q if e in prev_q), default=None)
+        history.append({"iteration": it, "heat_w": dict(q), "added_resistance_k_w": dict(extra),
+                        "max_relative_change": change})
+        if change is not None and change < tol:
+            converged = True
+            break
+        if not edge_of:
+            converged = True  # nothing flows into the plate through a footprint: one-way is already exact
+            break
+        prev_q = q
+        new = {}
+        for r, e in edge_of.items():
+            rsp = fps[r]["spreading_resistance_k_w"]
+            if rsp is not None and rsp > 0:
+                new[e] = rsp
+        extra = new
+        cur = run_steady(project, extra)
+        if cur["status"] != "converged":
+            raise SpatialError("the network did not converge with the coupled spreading resistances")
+        field = spatial_analysis(project, cur, target, cells_long, k_inplane_w_mk)
+
+    def temps(res):
+        return {c["id"]: c for c in res["components"]}
+
+    b, c = temps(base), temps(cur)
+    changes = []
+    for cid, cc in c.items():
+        bb = b[cid]
+        tb = bb["junction_temperature_k"] or bb["case_temperature_k"]
+        tc = cc["junction_temperature_k"] or cc["case_temperature_k"]
+        changes.append({"id": cid, "name": cc["name"], "basis": "junction" if cc["junction_temperature_k"] else "case",
+                        "lumped_k": tb, "coupled_k": tc, "delta_k": tc - tb,
+                        "limit_k": cc["limit_k"], "status": cc["status"], "lumped_status": bb["status"]})
+    changes.sort(key=lambda x: -abs(x["delta_k"]))
+    edges = []
+    by_id = {e["id"]: e for e in cur["edges"]}
+    base_edges = {e["id"]: e for e in base["edges"]}
+    for e, R in extra.items():
+        edges.append({"edge_id": e, "label": by_id[e]["label"], "added_resistance_k_w": R,
+                      "lumped_resistance_k_w": base_edges[e]["resistance_k_w"],
+                      "coupled_resistance_k_w": by_id[e]["resistance_k_w"],
+                      "lumped_heat_w": abs(base_edges[e]["heat_flow_w"]), "coupled_heat_w": abs(by_id[e]["heat_flow_w"])})
+    field["coupling"] = {
+        "mode": "two_way", "converged": converged, "iterations": len(history), "tolerance": tol,
+        "history": history, "edges": edges, "components": changes,
+        "summary": {"energy_balance_error": cur["summary"]["energy_balance_error"],
+                    "air_temperature_k": cur["summary"]["air_temperature_k"],
+                    "lumped_air_temperature_k": base["summary"]["air_temperature_k"]},
+    }
+    if not converged:
+        field["warnings"].append(f"Two-way coupling did not converge in {max_iter} iterations; the corrected "
+                                 "temperatures are not reliable.")
+    # the field's notes about "between 0 and X K hotter" refer to one-way coupling: replace them
+    field["notes"] = [n for n in field["notes"] if "is between 0 and" not in n]
+    field["assumptions"] = [a for a in field["assumptions"] if not a.startswith("One-way coupling")] + [
+        "Two-way coupling: the resolved spreading resistance (footprint mean minus plate mean, over the footprint "
+        "heat) is added in series with each feeding connection and the network is re-solved, iterated until the "
+        f"footprint heat flows change by less than {100 * tol:g} %. The stored steady run is unchanged; corrected "
+        "temperatures are reported here."]
+    return field
+
+
+def _footprint_edges(steady: dict, target: str, fps: dict) -> dict[str, str]:
+    """Network edge carrying each footprint's heat (the user connection between that part and the plate)."""
+    out = {}
+    for e in steady["edges"]:
+        for ref in fps:
+            if {e["a"], e["b"]} == {ref, target} and e["id"].startswith("conn:"):
+                out[ref] = e["id"]
+    return out

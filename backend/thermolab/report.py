@@ -346,6 +346,20 @@ def _spatial_section(run: dict) -> str:
                             _n(f["heat_in_w"], "{:.2f}"), _c(f["mean_temperature_k"]), _c(f["max_temperature_k"]),
                             _n(f["rise_above_plate_mean_k"], "{:.2f}"), _n(f["spreading_resistance_k_w"], "{:.3f}"),
                             _n(f.get("lumped_spreading_k_w"), "{:.3f}")] for f in s["footprints"]]))
+    cp = s.get("coupling") or {}
+    if cp.get("mode") == "two_way":
+        out.append(f"<h3>Two-way coupling: corrected network temperatures</h3><p class='small'>"
+                   f"{'Converged' if cp['converged'] else 'Not converged'} in {cp['iterations']} iterations. The resolved "
+                   "spreading resistance is added in series with each feeding connection and the network re-solved. "
+                   "The stored steady run (sections 8–9) is unchanged.</p>")
+        out.append(_table(["Connection", "Added R (K/W)", "R lumped → coupled (K/W)", "Heat lumped → coupled (W)"],
+                          [[escape(e["label"]), _n(e["added_resistance_k_w"], "{:.3f}"),
+                            f"{_n(e['lumped_resistance_k_w'], '{:.3f}')} → {_n(e['coupled_resistance_k_w'], '{:.3f}')}",
+                            f"{e['lumped_heat_w']:.2f} → {e['coupled_heat_w']:.2f}"] for e in cp["edges"]]))
+        out.append(_table(["Component", "Basis", "Lumped (°C)", "Coupled (°C)", "Δ (K)", "Limit (°C)", "Status"],
+                          [[escape(c["name"]), c["basis"], _c(c["lumped_k"]), _c(c["coupled_k"]), f"{c['delta_k']:+.2f}",
+                            _c(c["limit_k"]), f"<span class='st {c['status']}'>{escape(c['status'].replace('_', ' '))}</span>"]
+                           for c in cp["components"]]))
     for n in s["notes"] + s["warnings"]:
         out.append(f"<p class='small'>{escape(n)}</p>")
     out.append("<h3>Sub-model assumptions</h3><ul>" + "".join(f"<li>{escape(a)}</li>" for a in s["assumptions"]) + "</ul>")

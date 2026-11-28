@@ -37,10 +37,32 @@ def _failure(kind: str, project: Project, issues: list[Issue], message: str, t0:
     }
 
 
-def run_steady(project: Project) -> dict:
+def _add_series_resistance(built: BuiltModel, extra: dict[str, float]) -> None:
+    """Put an extra resistance (K/W) in series with named conductors: G' = 1 / (1/G + R).
+    Used by the two-way spatial coupling to add resolved spreading resistances."""
+    for c in built.network.conductors:
+        R = extra.get(c.id)
+        if not R:
+            continue
+        if R < 0:
+            raise ModelError("invalid_coupling", f"{c.label}: negative coupling resistance {R:g} K/W")
+        inner = c.evaluate
+
+        def ev(Ta, Tb, t, inner=inner, R=R):
+            G, calc = inner(Ta, Tb, t)
+            G2 = 1.0 / (1.0 / G + R)
+            return G2, {**calc, "conductance_w_k": G2, "base_conductance_w_k": G,
+                        "added_spreading_resistance_k_w": R,
+                        "formula": f"{calc.get('formula', 'G')};  G' = 1/(1/G + R_sp,2D)"}
+        c.evaluate = ev
+
+
+def run_steady(project: Project, extra_resistance: dict[str, float] | None = None) -> dict:
     t0 = time.perf_counter()
     try:
         built = build(project)
+        if extra_resistance:
+            _add_series_resistance(built, extra_resistance)
         sv = project.solver
         res = solve_steady(built.network, SolverSettings(sv.tolerance_k, sv.max_iterations, sv.relaxation))
     except ValidationFailed as e:

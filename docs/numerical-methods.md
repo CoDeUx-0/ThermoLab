@@ -50,6 +50,16 @@ The lumped model treats every part as isothermal. The sub-model solves one plate
 - A grid-convergence estimate. The same problem is solved on a grid with half the cells in each direction; for a second-order scheme the error is about the difference divided by 3 (Richardson).
 - Warnings when the thin-plate assumption is doubtful (t/L > 10 %) or the estimated grid error exceeds 0.5 K.
 
+**Two-way coupling** (`coupling: "two_way"`, board and plate targets only).
+
+- **How it works.** The resolved spreading resistance under each part that feeds heat into the plate is added in series with that part's connection: `G' = 1/(1/G + R_sp)`. The network is then re-solved and the field re-computed. This repeats until the footprint heat flows change by less than 1 %; on the demo it takes 3–4 rounds.
+- **Where results go.** The stored steady run is not changed, because the inputs are the same. The corrected network temperatures are stored in the spatial run and shown in the card and the report.
+- **Demo result** (board k = 20 W/m·K):
+  - CPU junction 83.0 → 94.3 °C.
+  - VRM junction 86.6 → 110.2 °C.
+  - Heat into the board through the CPU footprint 9.46 → 6.38 W. The rest is diverted to the heat sink.
+- **Heat-sink bases are excluded.** Their network path already contains the Lee (1995) spreading resistance.
+
 **API.**
 
 - `POST /api/projects/{id}/spatial` with `{target, cells_long, k_inplane_w_mk}`. It returns 409 when the steady run is missing, failed or out of date, so a field is never built on stale boundary conditions.
@@ -70,6 +80,9 @@ The lumped model treats every part as isothermal. The sub-model solves one plate
 | Sub-model with k → ∞ | Must reproduce the lumped temperature exactly | Within 2 mK for board, CPU and both sink bases |
 | CPU sink base spreading | Lee et al. (1995) closed form used by the lumped model | Resolved 0.024 K/W vs 0.0275 K/W (−13 %, consistent with the 2D model omitting through-thickness spreading) |
 | Grid refinement 100 → 200 cells | Richardson estimate | Peak moves less than 1.5 × the estimate |
+| Two-way coupling fixed point | Each feeding part's case temperature = footprint mean + Q/G | Within the plate-mean vs node offset (0.43 K) + 0.05 K |
+| Two-way coupling, k → ∞ | No correction | All component changes < 0.01 K |
+| Two-way coupling vs in-plane k | Correction must shrink as k increases | CPU Δ at 80 W/m·K < Δ at 20 W/m·K |
 
 ## 4. Integration study: FEA and CFD engines
 
@@ -92,10 +105,11 @@ ThermoLab should not rebuild general 3D FEM or CFD solvers. The table below show
 
 - No 3D conduction inside parts: the thin-plate model covers boards and sink bases, the common hot-spot question.
 - No CFD: it is far too costly for the interactive loop. The adapter above is the path.
-- No two-way coupling: the resolved spreading resistance is reported with an instruction to add it to the connection. Automatic iteration is the next step (§5).
+- Two-way coupling is limited to boards and plates, and only to parts that feed heat into the plate. A sink base already carries an analytical spreading resistance in the network.
 
 ## 5. Next steps
 
-1. **Two-way coupling.** Add the resolved footprint spreading resistances to the lumped connections, re-solve, and iterate until the footprint heats change by less than 1 %.
+1. ~~Two-way coupling~~: done (§2.2).
 2. **Non-rectangular plates and cut-outs** using scikit-fem on a Gmsh mesh.
 3. **Transient fields.** Backward Euler on the same FV operator, driven by the stored transient run.
+4. **Several plates coupled at once** (e.g. a board and the sink base together).

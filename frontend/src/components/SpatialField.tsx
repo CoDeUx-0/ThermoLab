@@ -4,9 +4,9 @@ import { fieldDataUrl, isolines } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
 import { useStale, useWS } from '../store/workspace'
-import type { SpatialResult, SpatialTarget } from '../types/results'
+import type { CouplingMode, SpatialResult, SpatialTarget } from '../types/results'
 import { ChartFrame, useWidth } from './charts'
-import { Button, Icon, NumberField, Segmented, Select, Spinner, Toggle } from './ui'
+import { Button, Icon, NumberField, Segmented, Select, Spinner, StatusChip, Toggle } from './ui'
 
 const GRIDS = [
   { value: '50', label: 'Coarse', title: '50 cells on the long side' },
@@ -35,6 +35,7 @@ export function SpatialPanel() {
   const [target, setTarget] = useState<string>(spatial?.request?.target ?? '')
   const [grid, setGrid] = useState<GridKey>((String(spatial?.request?.cells_long ?? 100) as GridKey))
   const [kOverride, setKOverride] = useState<number | null>(spatial?.request?.k_inplane_w_mk ?? null)
+  const [coupling, setCoupling] = useState<CouplingMode>(spatial?.request?.coupling ?? 'one_way')
 
   useEffect(() => {
     let live = true
@@ -62,34 +63,51 @@ export function SpatialPanel() {
     return lib.find((m) => m.id === matId) ?? null
   }, [tgt, project])
 
+  const canCouple = tgt?.kind === 'component'
+  const mode: CouplingMode = canCouple ? coupling : 'one_way'
   const controls = (
-    <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1.4fr)_auto_minmax(0,1fr)_auto] @lg:items-end">
-      <Select label="Part" value={target} disabled={!targets?.length || busy}
-        options={(targets ?? []).map((t) => ({ value: t.ref, label: `${t.name} · ${fmt(t.thickness_m * 1e3, 2)} mm`, group: t.kind === 'component' ? 'Plate-like components' : 'Heat-sink bases' }))} onChange={setTarget} />
-      <div className="min-w-0">
-        <div className="mb-1 text-xs text-fg-muted">Grid</div>
-        <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />
+    <div className="space-y-2">
+      <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_auto_auto] @lg:items-end">
+        <Select label="Part" value={target} disabled={!targets?.length || busy}
+          options={(targets ?? []).map((t) => ({ value: t.ref, label: `${t.name} · ${fmt(t.thickness_m * 1e3, 2)} mm`, group: t.kind === 'component' ? 'Plate-like components' : 'Heat-sink bases' }))} onChange={setTarget} />
+        <div className="min-w-0">
+          <div className="mb-1 text-xs text-fg-muted">Grid</div>
+          <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />
+        </div>
+        <div className="min-w-0">
+          <div className="mb-1 text-xs text-fg-muted">Coupling</div>
+          {canCouple ? (
+            <Segmented ariaLabel="Coupling with the network model" size="sm" value={coupling} onChange={setCoupling}
+              options={[{ value: 'one_way', label: 'One-way', title: 'Field only; the network results are not changed' },
+                { value: 'two_way', label: 'Two-way', title: 'Feed the resolved spreading back into the network and iterate' }]} />
+          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title="A heat-sink base already carries a spreading resistance in the network">One-way only</div>}
+        </div>
       </div>
-      <NumberField label="In-plane k" unit={U.kWmK} value={kOverride} allowEmpty min={0} minExclusive digits={4}
-        placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
-        onCommit={setKOverride} disabled={busy} />
-      <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !target || busy}
-        title={blockReason ?? 'Solve the 2D temperature field of the selected part'} onClick={() => runSpatial({ target, cells_long: Number(grid), k_inplane_w_mk: kOverride })}>
-        Solve field
-      </Button>
+      <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_auto] @lg:items-end">
+        <NumberField label="In-plane k" unit={U.kWmK} value={kOverride} allowEmpty min={0} minExclusive digits={4}
+          placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
+          onCommit={setKOverride} disabled={busy} />
+        <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !target || busy}
+          title={blockReason ?? 'Solve the 2D temperature field of the selected part'} onClick={() => runSpatial({ target, cells_long: Number(grid), k_inplane_w_mk: kOverride, coupling: mode })}>
+          {mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
+        </Button>
+      </div>
     </div>
   )
 
   return (
     <ChartFrame title="Spatial field · 2D finite volume"
       subtitle="In-plane temperature of one plate-like part, driven by the current steady run (sub-model)"
-      table={f ? { headers: ['Footprint', 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise over plate mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
+      table={f ? { headers: ['Footprint', 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise vs plate mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
         rows: f.footprints.map((p) => [p.name, p.coupling === 'heat_flow' ? 'imposed heat flow' : 'lumped temperature', fmt(p.heat_in_w, 3), degC(p.mean_temperature_k, 2), degC(p.max_temperature_k, 2),
           fmt(p.rise_above_plate_mean_k, 2), fmtSig(p.spreading_resistance_k_w, 3), fmtSig(p.lumped_spreading_k_w, 3)]) } : undefined}>
       <div className="@container space-y-3">
         {controls}
         {kOverride === null && tgt?.kind === 'component' && (
           <p className="text-[11px] leading-snug text-fg-subtle">Boards: in-plane k is set by copper (roughly 15–60 W/m·K for multilayer boards with planes); leave empty to use the material value.</p>
+        )}
+        {mode === 'two_way' && (
+          <p className="text-[11px] leading-snug text-fg-subtle">Two-way adds the resolved spreading resistance under each heat-feeding part to its connection and re-solves the network until the heat flows settle (typically 3–5 rounds). The stored steady run is not changed.</p>
         )}
         {targetsError && <p className="text-xs text-danger" role="alert">{targetsError}</p>}
         {targets && !targets.length && <p className="text-xs text-fg-muted">No plate-like part in this design. Boards, plates (thickness ≤ 25 % of the smaller side) and heat-sink bases can be modelled.</p>}
@@ -118,6 +136,7 @@ export function SpatialPanel() {
               )}
             </div>
             <FieldMap f={f} />
+            {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
             <FieldStats f={f} />
             {(f.warnings.length > 0 || f.notes.length > 0) && (
               <ul className="mt-3 space-y-1.5 text-xs">
@@ -134,6 +153,41 @@ export function SpatialPanel() {
         )}
       </div>
     </ChartFrame>
+  )
+}
+
+function CoupledTemps({ f }: { f: SpatialResult }) {
+  const c = f.coupling!
+  const select = useWS((s) => s.select)
+  const comps = (c.components ?? []).filter((x) => Math.abs(x.delta_k) >= 0.05)
+  return (
+    <section className="mt-3 rounded-xs border border-line bg-panel-2 p-2.5" aria-label="Corrected temperatures from two-way coupling">
+      <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2 text-xs">
+        <span className="font-medium text-fg">Corrected temperatures</span>
+        <span className={c.converged ? 'text-fg-muted' : 'text-warn'}>{c.converged ? `two-way coupling converged in ${c.iterations} rounds` : `did not converge in ${c.iterations} rounds`}</span>
+        <span className="text-fg-subtle">network re-solved with the resolved spreading; the steady run above is unchanged</span>
+      </div>
+      <table className="w-full text-xs tabular-nums">
+        <thead className="text-fg-muted"><tr>{['Component', 'Network', 'Coupled', 'Δ', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+        <tbody>
+          {comps.map((x) => (
+            <tr key={x.id} className="hover:bg-panel">
+              <td className="border-b border-line px-2 py-1"><button className="rounded-xs text-left text-fg hover:underline" onClick={() => select({ type: 'component', id: x.id })}>{x.name}</button><span className="ml-1 text-fg-subtle">{x.basis}</span></td>
+              <td className="border-b border-line px-2 py-1 text-right">{degC(x.lumped_k)} °C</td>
+              <td className="border-b border-line px-2 py-1 text-right font-medium text-fg">{degC(x.coupled_k)} °C</td>
+              <td className={`border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
+              <td className="border-b border-line px-2 py-1 text-right"><span className="inline-flex justify-end"><StatusChip status={x.status} /></span></td>
+            </tr>
+          ))}
+          {!comps.length && <tr><td colSpan={5} className="px-2 py-1 text-fg-muted">No component changes by more than 0.05 K.</td></tr>}
+        </tbody>
+      </table>
+      {(c.edges ?? []).length > 0 && (
+        <p className="mt-1.5 text-[11px] text-fg-muted">
+          {(c.edges ?? []).map((e) => `${e.label}: +${fmtSig(e.added_resistance_k_w, 3)} K/W, ${fmt(e.lumped_heat_w, 2)} → ${fmt(e.coupled_heat_w, 2)} W`).join(' · ')}
+        </p>
+      )}
+    </section>
   )
 }
 
@@ -164,7 +218,7 @@ function FieldStats({ f }: { f: SpatialResult }) {
       </dl>
       {f.footprints.length > 0 && (
         <table className="mt-3 w-full text-xs tabular-nums">
-          <thead className="text-fg-muted"><tr>{['Footprint', 'Heat in', 'Mean', 'Max', 'Rise', 'Spreading R'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+          <thead className="text-fg-muted"><tr>{['Footprint', 'Heat in', 'Mean', 'Max', 'Rise vs mean', 'Spreading R'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
           <tbody>
             {f.footprints.map((p) => (
               <tr key={p.ref}>

@@ -255,9 +255,22 @@ export interface SpatialResult {
   notes: string[]
   base_run_id: string
   input_hash: string
+  coupling?: SpatialCoupling
 }
 
-export interface SpatialRequest { target: string; cells_long: number; k_inplane_w_mk: number | null }
+export interface SpatialCoupling {
+  mode: 'one_way' | 'two_way'
+  converged?: boolean
+  iterations?: number
+  tolerance?: number
+  edges?: { edge_id: string; label: string; added_resistance_k_w: number; lumped_resistance_k_w: number | null
+    coupled_resistance_k_w: number | null; lumped_heat_w: number; coupled_heat_w: number }[]
+  components?: { id: string; name: string; basis: 'junction' | 'case'; lumped_k: number; coupled_k: number; delta_k: number
+    limit_k: number | null; status: LimitStatus; lumped_status: LimitStatus }[]
+}
+
+export type CouplingMode = 'one_way' | 'two_way'
+export interface SpatialRequest { target: string; cells_long: number; k_inplane_w_mk: number | null; coupling?: CouplingMode }
 
 export type AnyResult = SteadyResult | TransientResult | SpatialResult
 

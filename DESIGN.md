@@ -73,6 +73,10 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
   - Stale field: `warn` line, and the field is hidden on the canvas.
   - No eligible part: explanatory text.
 - **Grid badge**: `ok` when the estimated error is ≤ 0.5 K, otherwise `warn`.
+- **Coupling control**:
+  - A segmented One-way / Two-way control. Heat-sink bases show "One-way only" with a tooltip explaining why.
+  - The primary button reads "Solve coupled" in two-way mode.
+- **Corrected temperatures block**: sits under the map. Each component shows network vs coupled temperature; Δ is `danger` when hotter and `ok` when cooler. Status uses the labelled `StatusChip`, so colour is never the only carrier. The block states that the steady run is unchanged.
 
 ## Layout
 Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 220 px (resizable, collapsible). Canvas fills the rest.
@@ -90,4 +94,5 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — The fan curve chart is computed live from the unsaved document (`POST /api/airflow`, debounced 250 ms), so editing a curve or a vent gives immediate feedback without running the thermal solve.
 - 2026-11-28 — Toggle knob positioned with `left-0` (it drifted past the track because the button centres its content).
 - 2026-11-28 — Field map uses its own colour range, while the canvas overlay uses the shared range. Rationale: the map is for reading gradients; the canvas is for comparing parts.
+- 2026-11-28 — Two-way coupling results live in the spatial run, not the steady run. Rationale: the inputs are identical, so overwriting the steady run would break the input-hash contract and make the headline numbers depend on which part was last refined.
 - 2026-11-28 — A spatial field is shown only when it was solved from the steady run on screen and the inputs are unchanged (spec §7.3). Fields are never interpolated from lumped nodes.
