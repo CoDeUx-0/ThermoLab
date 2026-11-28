@@ -62,13 +62,63 @@ The lumped model treats every part as isothermal. The sub-model solves one plate
 
 **API.**
 
-- `POST /api/projects/{id}/spatial` with `{target, cells_long, k_inplane_w_mk}`. It returns 409 when the steady run is missing, failed or out of date, so a field is never built on stale boundary conditions.
+- `POST /api/projects/{id}/spatial` with `{target, cells_long, k_inplane_w_mk, coupling, model, heat_input}`; `model` is `auto`, `plate` or `block`. It returns 409 when the steady run is missing, failed or out of date, so a field is never built on stale boundary conditions.
 - `GET /api/projects/{id}/spatial/targets` lists the parts that can be modelled.
 - Runs are stored as type `spatial` together with `base_run_id`.
 
 **Rule from §7.3 of the specification.** The UI shows a contour only for a stored, current field. The 2D canvas replaces the uniform colour of that one plate and labels it as a solved field; every other part keeps its lumped colour.
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`)
+### 2.3 3D block sub-model (`fv3d.py`, `spatial3d.py`)
+
+Thick parts (packages, power devices, blocks) are not plates: heat crosses the body in all three directions. They are modelled as a homogeneous rectangular block.
+
+**Solver (`fv3d`).** Cell-centred finite volume, 7-point stencil, harmonic-mean face conductance, Picard iteration for k(T). Conductivity may be anisotropic per cell (kx, ky, kz).
+
+**Linear solve.**
+
+- Up to 6,000 unknowns: sparse direct (SuperLU).
+- Above that: conjugate gradients with a Jacobi preconditioner, to a relative residual of 1e-12. The matrix is symmetric positive definite. If CG fails, the solve falls back to the direct solver.
+- Timing: SuperLU took 4.4 s at 38k cells; CG takes 0.1 s.
+
+**Grid presets.** These are cell budgets of 20k, 60k and 150k (the maximum). The grid fills the chosen budget, so each preset is a distinct grid.
+
+**Boundary faces.** Each face cell carries a face node that is eliminated analytically. All exchanges on that face cell (convection, contacts, imposed flux) share its half-cell of conduction:
+
+    T_f = (G_h·T_c + Σ gᵢ·A·Tᵢ + q″·A) / (G_h + Σ gᵢ·A),   G_h = k·A / (Δ/2)
+
+A held temperature (g = ∞) fixes T_f. Heat imposed on a face therefore enters *at* the face, not at the cell centre. The first version deposited it at the cell centre, which is first order: the demo's grid estimates were 1–2.7 K. With face nodes they are ≤ 0.27 K (≤ 0.01 K for the power parts).
+
+**Sub-model rules.** The rules follow the plate model:
+
+- Contacts on any face of the part become footprints, using the same flux/Robin rule as the plate.
+- A connection to an enclosure wall is localised on the part face that looks at that wall within 5 mm, for example across a gap pad. This is stated as an assumption.
+- A mounted heat sink acts on the face its base sits on, found from the geometry (smallest gap ≤ 10 mm with in-plane overlap). The mount definition (the top face) is the fallback. The assumption names the face.
+- Connections without a location are spread over the whole surface.
+
+**Internal layers.** An optional stack (up to 8 layers) starts at the heat-input face, for example a copper tab, die attach and die. Each layer has a thickness and a conductivity, and the remainder is the component material.
+
+- **Mixed cells.** On the uniform grid, a cell holding several layers gets the series average of its layer fractions across the layers and the parallel average along them. The through-stack resistance of every cell is therefore exact, which is tested.
+- **Grid refinement.** The stack axis is refined so the heated layer, and every layer thicker than 5 % of the depth, spans at least 4 cells (up to 96 cells). The in-plane axes give up cells to keep within budget.
+- **Thin passive layers.** Layers such as a 50 µm attach act through their exact series resistance.
+- **Effect on the demo transistor** (tab, attach and die over a 25 % patch). Without stack refinement, the die temperature drifted 63.9 → 58.4 → 56.2 °C over the three presets. With refinement it agrees within 0.004 K across presets, and the grid estimate is ≤ 0.36 K.
+- **Heated layer.** One layer can be marked as heated (the die), and the power is then generated in it. The result reports the die's maximum and power-weighted mean, next to the lumped junction (case + P·R_jc), with a warning that the field now includes the path that R_jc represents.
+- **Heated area.** Heat entering through a face, or generated in the heated layer, can be confined to a centred patch with the face's aspect ratio (the die footprint).
+
+**Heat input is a user choice.** Where the heat enters is not in the lumped model.
+
+- **Part has R_jc:** the heat reaches the body at the case reference surface (exposed pad, tab or lid). The user must pick that face, or the API returns 422. A volumetric source is allowed but carries a warning: the body would then carry heat that in reality bypasses it.
+- **Part without R_jc:** the default is a uniform volumetric source.
+
+**Outputs.**
+
+- Field views: the top, mid and bottom layers, plus x–z and y–z sections through the hot spot.
+- Statistics: the 3D hot spot and the largest temperature difference across the thinnest dimension.
+- Footprints, with the face(s) each one lies on.
+- A spreading resistance only where the footprint is not on the heat-input face. There, rise/heat is not a spreading resistance.
+
+**Model choice.** Thickness/span ≤ 0.10 defaults to the plate; ≤ 0.25 offers both models; above 0.25 the block is the only model. Two-way coupling remains plate-only.
+
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -83,6 +133,20 @@ The lumped model treats every part as isothermal. The sub-model solves one plate
 | Two-way coupling fixed point | Each feeding part's case temperature = footprint mean + Q/G | Within the plate-mean vs node offset (0.43 K) + 0.05 K |
 | Two-way coupling, k → ∞ | No correction | All component changes < 0.01 K |
 | Two-way coupling vs in-plane k | Correction must shrink as k increases | CPU Δ at 80 W/m·K < Δ at 20 W/m·K |
+| 3D: flux in, convection out (1D) | Exact linear profile | Exact to 1e-9 |
+| 3D: flux and convection on the same face | Isothermal block at T∞ + q″/h | Exact to 1e-9 (fails with a cell-centre flux) |
+| 3D: uniform source between held faces | Parabola plus known truncation q‴Δz²/8k | Matches to 1e-9 |
+| 3D: manufactured `sin·sin·sin` | Exact | Second order (error ratios > 3.3, 3.5) |
+| 3D: heated sub-volume, wall + convection | **scikit-fem** Hex1 FEM | Within 5e-3 of the span |
+| Block sub-model with k → ∞ | Lumped temperature | Within 0.1 K, block span < 0.05 K |
+| Block footprint heat | Lumped connection heat | Within 5 %; energy balance < 1e-9 |
+| Heat input opposite the wall | Must be hotter than input at the wall face | Yes, by more than 1 K |
+| 3D layered stack, anisotropic k | Exact series sum Σ t/k | Exact to 1e-8 |
+| Layer fractions on non-aligned grids | Stack resistance preserved | Exact to 1e-12 for 7, 18, 41 cells |
+| Iterative (CG) vs direct solve | Same field | Within 1e-7 K |
+| Layered die, 20k vs 60k cells | Grid independence | Die max within 0.05 K |
+| Copper layer under a 10 % heat patch | Must lower the peak vs no layer | Yes, by more than 0.5 K |
+| Cell-budget presets | Distinct grids within each budget | 60–100 % of the budget, strictly increasing |
 
 ## 4. Integration study: FEA and CFD engines
 
@@ -103,13 +167,14 @@ ThermoLab should not rebuild general 3D FEM or CFD solvers. The table below show
 
 **Not done in Phase 5, and why.**
 
-- No 3D conduction inside parts: the thin-plate model covers boards and sink bases, the common hot-spot question.
+- 3D conduction inside parts was added after Phase 5 (§2.3), including user-defined internal layers. Layers span the full cross-section; only the heat source can be a patch.
 - No CFD: it is far too costly for the interactive loop. The adapter above is the path.
 - Two-way coupling is limited to boards and plates, and only to parts that feed heat into the plate. A sink base already carries an analytical spreading resistance in the network.
 
 ## 5. Next steps
 
 1. ~~Two-way coupling~~: done (§2.2).
+1. ~~3D blocks for thick parts~~: done (§2.3).
 2. **Non-rectangular plates and cut-outs** using scikit-fem on a Gmsh mesh.
 3. **Transient fields.** Backward Euler on the same FV operator, driven by the stored transient run.
 4. **Several plates coupled at once** (e.g. a board and the sink base together).

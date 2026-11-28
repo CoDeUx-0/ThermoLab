@@ -323,29 +323,70 @@ def _thermal(f: float) -> str:
     return "#%02x%02x%02x" % tuple(round(a + (b - a) * t) for a, b in zip(rgb[i], rgb[i + 1]))
 
 
+FACE_NAMES = {"xmin": "left", "xmax": "right", "ymin": "front", "ymax": "back", "zmin": "bottom", "zmax": "top"}
+
+
 def _spatial_section(run: dict) -> str:
     s = run["result"]
     st, g = s["stats"], s["grid_convergence"]
+    block = s.get("model") == "block"
+    cells = " × ".join(str(c) for c in (s["cells_3d"] if block else s["cells"]))
     out = [f"<section><h2>9d. Spatial temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
-           f"<p class='small'>Run {escape(run['label'])} · {escape(s['method'])} · {s['cells'][0]} × {s['cells'][1]} cells · "
-           f"boundary conditions from steady run <code>{escape(s['base_run_id'])}</code>.</p>"]
-    out.append(_svg_field(s))
+           f"<p class='small'>Run {escape(run['label'])} · {'3D block' if block else '2D plate'} · {escape(s['method'])} · "
+           f"{cells} cells · boundary conditions from steady run <code>{escape(s['base_run_id'])}</code>.</p>"]
+    if block:
+        hx, hy, hz = st["hotspot_3d_m"]
+        for sid in ("top", "xz"):
+            v = next(x for x in s["slices"] if x["id"] == sid)
+            fps = [{**f, **ff} for f in s["footprints"] for ff in f["faces"] if v["face"] and ff["face"] == v["face"]]
+            hot = [hx, hz] if sid == "xz" else None
+            out.append(f"<h3>{escape(v['label'])}</h3>" + _svg_field({**s, **v, "footprints": fps,
+                                                                       "stats": {**st, "hotspot_m": hot}}))
+        hot_txt = f"x {hx * 1e3:.1f}, y {hy * 1e3:.1f}, z {hz * 1e3:.1f}"
+    else:
+        out.append(_svg_field(s))
+        hot_txt = f"{s['plane_axes'][0]} {st['hotspot_m'][0] * 1e3:.1f}, {s['plane_axes'][1]} {st['hotspot_m'][1] * 1e3:.1f}"
     err = g.get("estimated_error_k")
-    out.append(_table(["Quantity", "Value"], [
+    rows = [
         ["Minimum / mean / maximum (°C)", f"{_c(st['min_k'])} / {_c(st['mean_k'])} / {_c(st['max_k'])}"],
         ["Lumped node temperature (°C)", _c(st["lumped_temperature_k"])],
-        ["Hot spot (mm)", f"{s['plane_axes'][0]} {st['hotspot_m'][0] * 1e3:.1f}, {s['plane_axes'][1]} {st['hotspot_m'][1] * 1e3:.1f}"],
+        ["Hot spot (mm)", hot_txt],
+    ]
+    if block:
+        rows.append([f"Through-thickness difference, max across {st['thinnest_axis']} (K)", f"{st['through_thickness_max_k']:.2f}"])
+        hi = s.get("heat_input")
+        frac = s.get("heat_area_fraction", 1.0)
+        die = s.get("heated_layer")
+        rows.append(["Heat input", "none" if hi is None else "volumetric" if hi == "volume" and not die else
+                     (f"heated layer ({escape(die['name'])})" if die else f"{hi} face")
+                     + (f", centred patch {100 * frac:.0f} % of the face" if frac < 1 else "")])
+        if die:
+            rows.append(["Heated layer max / power-weighted mean (°C)", f"{_c(die['max_k'])} / {_c(die['mean_k'])}"])
+            if die.get("lumped_junction_k"):
+                rows.append(["Lumped junction, case + P·R_jc (°C)", _c(die["lumped_junction_k"])])
+    rows += [
         ["Energy balance error", f"{st['energy_balance_error']:.1e}"],
-        ["Estimated discretisation error (K)", _n(err, "{:.3f}") + (f" (vs {g['coarse_cells'][0]} × {g['coarse_cells'][1]} cells)" if g.get("coarse_cells") else "")],
-    ]))
+        ["Estimated discretisation error (K)", _n(err, "{:.3f}") + (f" (vs {' × '.join(str(c) for c in g['coarse_cells'])} cells)" if g.get("coarse_cells") else "")],
+    ]
+    out.append(_table(["Quantity", "Value"], rows))
+    if block and s.get("layers"):
+        out.append(f"<h3>Internal layers (from the {escape(s['heat_input'] or '')} face inward)</h3>")
+        out.append(_table(["Layer", "Thickness (mm)", "k (W/m·K)", "Heat"],
+                          [[escape(ly.get("name") or f"Layer {i + 1}"), f"{ly['thickness_m'] * 1e3:.3g}",
+                            f"{ly['k_w_mk']:g}", "generated here" if ly.get("heated") else ""]
+                           for i, ly in enumerate(s["layers"])]
+                          + [["Component material (remainder)", "", "", ""]]))
     if s["footprints"]:
+        body = "part" if block else "plate"
         out.append("<h3>Footprints</h3>")
-        out.append(_table(["Part", "Coupling", "Heat into plate (W)", "Mean (°C)", "Max (°C)", "Rise above plate mean (K)",
-                           "Spreading R (K/W)", "Lumped spreading R (K/W)"],
-                          [[escape(f["name"]), "imposed heat flow" if f["coupling"] == "heat_flow" else "lumped temperature",
+        out.append(_table(["Part", "Face" if block else "Coupling", f"Heat into {body} (W)", "Mean (°C)", "Max (°C)",
+                           f"Rise above {body} mean (K)", "Spreading R (K/W)"] + ([] if block else ["Lumped spreading R (K/W)"]),
+                          [[escape(f["name"]),
+                            ", ".join(FACE_NAMES[ff["face"]] for ff in f["faces"]) if block else
+                            "imposed heat flow" if f["coupling"] == "heat_flow" else "lumped temperature",
                             _n(f["heat_in_w"], "{:.2f}"), _c(f["mean_temperature_k"]), _c(f["max_temperature_k"]),
-                            _n(f["rise_above_plate_mean_k"], "{:.2f}"), _n(f["spreading_resistance_k_w"], "{:.3f}"),
-                            _n(f.get("lumped_spreading_k_w"), "{:.3f}")] for f in s["footprints"]]))
+                            _n(f["rise_above_plate_mean_k"], "{:.2f}"), _n(f["spreading_resistance_k_w"], "{:.3f}")]
+                           + ([] if block else [_n(f.get("lumped_spreading_k_w"), "{:.3f}")]) for f in s["footprints"]]))
     cp = s.get("coupling") or {}
     if cp.get("mode") == "two_way":
         out.append(f"<h3>Two-way coupling: corrected network temperatures</h3><p class='small'>"
@@ -400,24 +441,26 @@ def _svg_field(s: dict, max_cols: int = 80) -> str:
                     f"stroke='#16181d' stroke-width='1' stroke-dasharray='4 2'/>"
                     f"<text x='{X0 + 3:.1f}' y='{Y0 + 11:.1f}' font-size='10' fill='#16181d' paint-order='stroke' "
                     f"stroke='#fff' stroke-width='3'>{escape(f['name'])}</text>")
-    hx, hy = s["stats"]["hotspot_m"]
-    HX, HY = (hx - ox) / lx * W, H - (hy - oy) / ly * H
-    hot = (f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#fff' stroke-width='2'/>"
-           f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#16181d' stroke-width='1'/>")
+    hot = ""
+    if s["stats"].get("hotspot_m"):
+        hx, hy = s["stats"]["hotspot_m"]
+        HX, HY = (hx - ox) / lx * W, H - (hy - oy) / ly * H
+        hot = (f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#fff' stroke-width='2'/>"
+               f"<circle cx='{HX:.1f}' cy='{HY:.1f}' r='4' fill='none' stroke='#16181d' stroke-width='1'/>")
     lg_x = W + 24
     stops = "".join(f"<stop offset='{k / (len(THERMAL_STOPS) - 1):.3f}' stop-color='{c}'/>" for k, c in enumerate(THERMAL_STOPS))
     ticks = "".join(f"<text x='{lg_x + 16}' y='{H - (v + C0 - lo) / span * H + 3:.1f}' font-size='10'>{v:.1f}</text>"
                     for v in _nice_ticks(lo - C0, hi - C0))
     a0, a1 = s["plane_axes"]
-    return (f"<svg viewBox='-4 -4 {lg_x + 64} {H + 30}' width='{lg_x + 64:.0f}' style='max-width:100%;height:auto' role='img' "
+    return (f"<svg viewBox='-4 -4 {lg_x + 64} {H + (44 if W < 320 else 30)}' width='{lg_x + 64:.0f}' style='max-width:100%;height:auto' role='img' "
             f"aria-label='Temperature field of {escape(s['name'])}, {_c(lo)} to {_c(hi)} °C'>"
             f"<defs><linearGradient id='tg' x1='0' y1='1' x2='0' y2='0'>{stops}</linearGradient></defs>"
             + "".join(rects) + "".join(outl) + hot +
             f"<rect x='0' y='0' width='{W:.1f}' height='{H:.1f}' fill='none' stroke='#5b616e'/>"
             f"<rect x='{lg_x}' y='0' width='12' height='{H:.1f}' fill='url(#tg)'/>{ticks}"
             f"<text x='{lg_x}' y='{H + 14}' font-size='10'>°C</text>"
-            f"<text x='0' y='{H + 14}' font-size='10' fill='#5b616e'>{a0} →  {lx * 1e3:.1f} mm × {a1} ↑ {ly * 1e3:.1f} mm · "
-            f"○ hot spot · dashed: footprints</text></svg>")
+            f"<text x='0' y='{H + (28 if W < 320 else 14)}' font-size='10' fill='#5b616e'>{a0} →  {lx * 1e3:.1f} mm × {a1} ↑ {ly * 1e3:.1f} mm"
+            + (" · ○ hot spot" if hot else "") + (" · dashed: footprints" if outl else "") + "</text></svg>")
 
 
 def _nice_ticks(lo, hi, n=5):

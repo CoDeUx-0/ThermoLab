@@ -137,3 +137,35 @@ def test_spatial_run_requires_current_converged_steady_run(client):
     client.put(f"/api/projects/{pid}", json=doc)
     stale = client.post(f"/api/projects/{pid}/spatial", json=body)
     assert stale.status_code == 409 and "out of date" in stale.json()["detail"]
+
+
+def test_block_spatial_run_and_report(client):
+    p = client.post("/api/projects", json={"template": "demo_advanced"}).json()
+    pid = p["id"]
+    targets = client.get(f"/api/projects/{pid}/spatial/targets").json()
+    block = next(t for t in targets if t["model"] == "block")
+    assert block["models"][-1] == "block"
+    steady = client.post(f"/api/projects/{pid}/runs", json={"type": "steady"}).json()
+    body = {"target": block["ref"], "cells_long": 30, "model": "block", "heat_input": "volume"}
+    run = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert run.status_code == 201, run.text
+    res = run.json()["result"]
+    assert res["model"] == "block" and res["summary"]["model"] == "block"
+    assert len(res["cells_3d"]) == 3 and {s["face"] for s in res["slices"]} >= {"zmax"}
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": run.json()["id"]})
+    assert rep.status_code == 200 and "3D block" in rep.text and "Through-thickness" in rep.text
+    two = client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"})
+    assert two.status_code == 422 and "plate" in two.json()["detail"]
+    bad = client.post(f"/api/projects/{pid}/spatial", json={**body, "heat_input": "inside"})
+    assert bad.status_code == 422
+    layered = {**body, "target": "component:q1", "heat_input": "right", "heat_area_fraction": 0.25,
+               "layers": [{"name": "Tab", "thickness_m": 0.0013, "k_w_mk": 390},
+                          {"name": "Die", "thickness_m": 0.0003, "k_w_mk": 150, "heated": True}]}
+    lr = client.post(f"/api/projects/{pid}/spatial", json=layered)
+    assert lr.status_code == 201, lr.text
+    assert lr.json()["result"]["heated_layer"]["name"] == "Die"
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": lr.json()["id"]})
+    assert "Internal layers" in rep.text and "Heated layer max" in rep.text
+    for bad_layer in ({"thickness_m": 0, "k_w_mk": 1}, {"thickness_m": 0.001, "k_w_mk": -1}):
+        assert client.post(f"/api/projects/{pid}/spatial", json={**layered, "layers": [bad_layer]}).status_code == 422
+    assert client.post(f"/api/projects/{pid}/spatial", json={**layered, "heat_area_fraction": 0}).status_code == 422

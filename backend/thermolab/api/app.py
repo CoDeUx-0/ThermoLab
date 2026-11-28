@@ -216,11 +216,23 @@ def get_run(pid: str, rid: str):
     return r
 
 
+class LayerSpec(BaseModel):
+    name: str = Field("", max_length=60)
+    thickness_m: float = Field(gt=0)
+    k_w_mk: float = Field(gt=0)
+    heated: bool = False
+
+
 class SpatialRequest(BaseModel):
     target: str
     cells_long: int = Field(100, ge=8, le=400)
     k_inplane_w_mk: float | None = Field(None, gt=0)
     coupling: Literal["one_way", "two_way"] = "one_way"
+    model: Literal["auto", "plate", "block"] = "auto"
+    heat_input: Literal["volume", "left", "right", "front", "back", "top", "bottom"] | None = None
+    layers: list[LayerSpec] = Field(default_factory=list, max_length=8)
+    heat_area_fraction: float = Field(1.0, gt=0, le=1)
+    max_cells: int | None = Field(None, ge=1000, le=150_000)  # 3D block: cell budget (the grid fills it)
     label: str | None = None
 
 
@@ -244,14 +256,23 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
         raise HTTPException(409, "The latest steady run is out of date with the saved project. Re-run the steady "
                                  "analysis first.")
     try:
-        fn = coupled_spatial_analysis if body.coupling == "two_way" else spatial_analysis
-        result = await run_in_threadpool(fn, p, base["result"], body.target, body.cells_long, body.k_inplane_w_mk)
+        if body.coupling == "two_way":
+            if body.model == "block" or body.layers or body.heat_area_fraction < 1:
+                raise SpatialError("two-way coupling is available for board and plate (2D) models only")
+            result = await run_in_threadpool(coupled_spatial_analysis, p, base["result"], body.target,
+                                             body.cells_long, body.k_inplane_w_mk)
+        else:
+            result = await run_in_threadpool(spatial_analysis, p, base["result"], body.target, body.cells_long,
+                                             body.k_inplane_w_mk, body.model, body.heat_input,
+                                             [ly.model_dump() for ly in body.layers], body.heat_area_fraction,
+                                             body.max_cells)
     except SpatialError as exc:
         raise HTTPException(422, str(exc)) from exc
     result["base_run_id"] = base["id"]
     result["input_hash"] = h
     result.setdefault("coupling", {"mode": "one_way"})
-    result["summary"] = {"target": result["target"], "name": result["name"], "coupling": result["coupling"]["mode"],
+    result["summary"] = {"target": result["target"], "name": result["name"], "model": result.get("model", "plate"),
+                         "coupling": result["coupling"]["mode"],
                          "max_temperature_k": result["stats"]["max_k"], "cells": result["cells"]}
     existing = store.list_runs(pid)
     run = {

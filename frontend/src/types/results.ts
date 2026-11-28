@@ -208,12 +208,24 @@ export interface TransientResult {
   assumptions: string[]
 }
 
-export interface SpatialTarget { ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number }
+export type SpatialModel = 'plate' | 'block'
+export type HeatInput = 'volume' | 'left' | 'right' | 'front' | 'back' | 'top' | 'bottom'
+export type BlockFace = 'xmin' | 'xmax' | 'ymin' | 'ymax' | 'zmin' | 'zmax'
+/** Internal layer of a 3D block, stacked from the heat-input face inward */
+export interface LayerSpec { name: string; thickness_m: number; k_w_mk: number; heated?: boolean }
+export interface SpatialTarget {
+  ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number
+  /** default model, and the models that apply (plate only when the part is thin) */
+  model: SpatialModel; models: SpatialModel[]
+}
 
 export interface SpatialFootprint {
   name: string
   ref: string
-  side: 'top' | 'bottom'
+  side?: 'top' | 'bottom'
+  /** block model: the face(s) of the part the footprint lies on, rect in that face's plane */
+  face?: BlockFace
+  faces?: { face: BlockFace; rect_m: [number, number, number, number] }[]
   contact_area_m2: number
   /** heat_flow: the lumped heat flow is imposed; temperature: held at the lumped temperature of that part */
   coupling: 'heat_flow' | 'temperature'
@@ -227,8 +239,32 @@ export interface SpatialFootprint {
   rect_m: [number, number, number, number]
 }
 
+/** One 2D view of a 3D block field: a cell layer or a section through the hot spot */
+export interface SpatialSlice {
+  id: 'top' | 'mid' | 'bottom' | 'xz' | 'yz'
+  label: string
+  plane_axes: [string, string]
+  origin_m: [number, number]
+  size_m: [number, number]
+  cells: [number, number]
+  x_m: number[]
+  y_m: number[]
+  temperature_k: number[][]
+  /** block face this layer lies on (footprints on it are drawn), null for interior layers and sections */
+  face: BlockFace | null
+}
+
 export interface SpatialResult {
   type: 'spatial'
+  /** absent on results stored before 3D blocks existed (plate) */
+  model?: SpatialModel
+  cells_3d?: [number, number, number]
+  slices?: SpatialSlice[]
+  heat_input?: HeatInput | null
+  layers?: LayerSpec[]
+  heat_area_fraction?: number
+  /** heated (die) layer: temperatures, and the lumped junction for comparison */
+  heated_layer?: { name: string; max_k: number; mean_k: number; lumped_junction_k: number | null } | null
   status: 'converged' | 'failed'
   target: string
   name: string
@@ -244,12 +280,13 @@ export interface SpatialResult {
   temperature_k: number[][]
   stats: {
     min_k: number; max_k: number; mean_k: number; hotspot_m: [number, number]
+    hotspot_3d_m?: [number, number, number]; through_thickness_max_k?: number; thinnest_axis?: 'x' | 'y' | 'z'
     lumped_temperature_k: number; mean_minus_lumped_k: number
     energy_balance_error: number; iterations: number; heat_in_w: number
   }
   exchanges: { name: string; heat_out_w: number }[]
   footprints: SpatialFootprint[]
-  grid_convergence: { coarse_cells: [number, number] | null; max_difference_k: number | null; estimated_error_k: number | null }
+  grid_convergence: { coarse_cells: number[] | null; max_difference_k: number | null; estimated_error_k: number | null }
   assumptions: string[]
   warnings: string[]
   notes: string[]
@@ -270,7 +307,13 @@ export interface SpatialCoupling {
 }
 
 export type CouplingMode = 'one_way' | 'two_way'
-export interface SpatialRequest { target: string; cells_long: number; k_inplane_w_mk: number | null; coupling?: CouplingMode }
+export interface SpatialRequest {
+  target: string; cells_long: number; k_inplane_w_mk: number | null; coupling?: CouplingMode
+  model?: SpatialModel | 'auto'; heat_input?: HeatInput | null
+  layers?: LayerSpec[]; heat_area_fraction?: number
+  /** 3D block: cell budget the grid fills */
+  max_cells?: number | null
+}
 
 export type AnyResult = SteadyResult | TransientResult | SpatialResult
 

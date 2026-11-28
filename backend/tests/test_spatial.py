@@ -23,7 +23,10 @@ def test_targets_are_plate_like_parts_and_sink_bases(solved):
     for t in spatial_targets(p):
         if t["kind"] == "component":
             c = next(c for c in p.components if f"component:{c.id}" == t["ref"])
-            assert c.size_m.z <= 0.25 * min(c.size_m.x, c.size_m.y)
+            thin = c.size_m.z <= 0.25 * min(c.size_m.x, c.size_m.y)
+            assert ("plate" in t["models"]) == thin and "block" in t["models"]
+        else:
+            assert t["models"] == ["plate"]
 
 
 @pytest.mark.parametrize("target", ["component:pcb", "component:cpu", "heatsink:hs_cpu", "heatsink:hs_wall"])

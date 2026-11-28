@@ -4,9 +4,9 @@ import { fieldDataUrl, isolines } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
 import { useStale, useWS } from '../store/workspace'
-import type { CouplingMode, SpatialResult, SpatialTarget } from '../types/results'
+import type { CouplingMode, HeatInput, LayerSpec, SpatialModel, SpatialResult, SpatialSlice, SpatialTarget } from '../types/results'
 import { ChartFrame, useWidth } from './charts'
-import { Button, Icon, NumberField, Segmented, Select, Spinner, StatusChip, Toggle } from './ui'
+import { Button, Icon, IconButton, NumberField, Segmented, Select, Spinner, StatusChip, TextField, Toggle } from './ui'
 
 const GRIDS = [
   { value: '50', label: 'Coarse', title: '50 cells on the long side' },
@@ -14,6 +14,38 @@ const GRIDS = [
   { value: '200', label: 'Fine', title: '200 cells on the long side' },
 ] as const
 type GridKey = (typeof GRIDS)[number]['value']
+const GRIDS_3D = [
+  { value: '20000', label: '20k', title: 'Coarse: about 20,000 cells' },
+  { value: '60000', label: '60k', title: 'Standard: about 60,000 cells' },
+  { value: '150000', label: '150k', title: 'Fine: about 150,000 cells (a few seconds)' },
+] as const
+type Grid3Key = (typeof GRIDS_3D)[number]['value']
+
+type LayerRow = LayerSpec & { key: number }
+let layerKey = 0
+/** Typical conductivities; the thickness comes from the package drawing and is always editable. */
+const LAYER_PRESETS: { value: string; label: string; layer: LayerSpec }[] = [
+  { value: 'cu', label: 'Copper tab / lead frame · k 390', layer: { name: 'Copper tab', thickness_m: 1e-3, k_w_mk: 390 } },
+  { value: 'attach', label: 'Solder die attach · k 50', layer: { name: 'Die attach', thickness_m: 5e-5, k_w_mk: 50 } },
+  { value: 'die', label: 'Silicon die (heated) · k 148', layer: { name: 'Silicon die', thickness_m: 3e-4, k_w_mk: 148, heated: true } },
+  { value: 'custom', label: 'Custom layer', layer: { name: 'Layer', thickness_m: 5e-4, k_w_mk: 1 } },
+]
+const AXIS_OF: Record<string, 'x' | 'y' | 'z'> = { left: 'x', right: 'x', front: 'y', back: 'y', bottom: 'z', top: 'z' }
+
+const HEAT_INPUTS: { value: HeatInput; label: string }[] = [
+  { value: 'volume', label: 'Throughout the body (volumetric)' },
+  { value: 'top', label: 'Top face' }, { value: 'bottom', label: 'Bottom face' },
+  { value: 'left', label: 'Left face (−x)' }, { value: 'right', label: 'Right face (+x)' },
+  { value: 'front', label: 'Front face (−y)' }, { value: 'back', label: 'Back face (+y)' },
+]
+const SLICES: { value: SpatialSlice['id']; label: string; title: string }[] = [
+  { value: 'top', label: 'Top', title: 'Top cell layer (seen from above)' },
+  { value: 'mid', label: 'Mid', title: 'Mid-height cell layer' },
+  { value: 'bottom', label: 'Bottom', title: 'Bottom cell layer (seen from above)' },
+  { value: 'xz', label: 'x–z', title: 'Vertical section through the hot spot, along x' },
+  { value: 'yz', label: 'y–z', title: 'Vertical section through the hot spot, along y' },
+]
+const FACE_NAME: Record<string, string> = { xmin: 'left', xmax: 'right', ymin: 'front', ymax: 'back', zmin: 'bottom', zmax: 'top' }
 
 export function SpatialPanel() {
   const project = useWS((s) => s.project)!
@@ -36,6 +68,11 @@ export function SpatialPanel() {
   const [grid, setGrid] = useState<GridKey>((String(spatial?.request?.cells_long ?? 100) as GridKey))
   const [kOverride, setKOverride] = useState<number | null>(spatial?.request?.k_inplane_w_mk ?? null)
   const [coupling, setCoupling] = useState<CouplingMode>(spatial?.request?.coupling ?? 'one_way')
+  const [modelPick, setModelPick] = useState<SpatialModel | null>(spatial?.request?.model === 'plate' || spatial?.request?.model === 'block' ? spatial.request.model : null)
+  const [heatInput, setHeatInput] = useState<HeatInput | ''>(spatial?.request?.heat_input ?? '')
+  const [grid3, setGrid3] = useState<Grid3Key>((String(spatial?.request?.max_cells ?? 60000) as Grid3Key))
+  const [layers, setLayers] = useState<LayerRow[]>(() => (spatial?.request?.layers ?? []).map((l) => ({ ...l, key: ++layerKey })))
+  const [areaFrac, setAreaFrac] = useState<number>(spatial?.request?.heat_area_fraction ?? 1)
 
   useEffect(() => {
     let live = true
@@ -54,25 +91,41 @@ export function SpatialPanel() {
   const steadyOk = steady?.result.status === 'converged'
   const blockReason = !steadyOk ? 'Needs a converged steady-state run.' : steadyStale ? 'The steady results are out of date with the current inputs.' : null
   const f = spatial?.result.status === 'converged' ? spatial.result : null
-  const tgt = targets?.find((t) => t.ref === target)
+  const tgt0 = targets?.find((t) => t.ref === target)
+  const tgt = tgt0 && { ...tgt0, model: tgt0.model ?? 'plate', models: tgt0.models ?? [tgt0.model ?? 'plate'] }
   const materialK = useMemo(() => {
-    if (!tgt) return null
-    const [kind, id] = tgt.ref.split(':')
+    if (!tgt0) return null
+    const [kind, id] = tgt0.ref.split(':')
     const matId = kind === 'component' ? project.components.find((c) => c.id === id)?.material_id : project.heat_sinks.find((h) => h.id === id)?.material_id
     const lib = useWS.getState().library.concat(project.custom_materials ?? [])
     return lib.find((m) => m.id === matId) ?? null
-  }, [tgt, project])
+  }, [tgt0, project])
 
-  const canCouple = tgt?.kind === 'component'
+  const model: SpatialModel = tgt && modelPick && tgt.models.includes(modelPick) ? modelPick : tgt?.model ?? 'plate'
+  const comp = tgt?.kind === 'component' ? project.components.find((c) => `component:${c.id}` === tgt.ref) : undefined
+  const needsHeatInput = model === 'block' && !!comp && comp.power_w > 0
+  const heatInputRequired = needsHeatInput && comp?.junction_to_case_k_w != null
+  const hi: HeatInput | null = !needsHeatInput ? null : heatInput || (heatInputRequired ? null : 'volume')
+  const faceInput = hi !== null && hi !== 'volume'
+  const stackDepth = faceInput && comp ? comp.size_m[AXIS_OF[hi]] : null
+  const useLayers = faceInput ? layers : []
+  const stackTotal = useLayers.reduce((a, l) => a + l.thickness_m, 0)
+  const layerError = stackDepth !== null && stackTotal > stackDepth * (1 + 1e-9)
+    ? `The layers add up to ${fmt(stackTotal * 1e3, 3)} mm, more than the part's ${fmt(stackDepth * 1e3, 3)} mm from the ${hi} face.` : null
+  const missingInput = needsHeatInput && hi === null ? `Choose where the heat of ${comp!.name} enters its body.` : layerError
+  const canCouple = tgt?.kind === 'component' && model === 'plate'
   const mode: CouplingMode = canCouple ? coupling : 'one_way'
+  const pickTarget = (ref: string) => { setTarget(ref); setModelPick(null); setHeatInput(''); setLayers([]); setAreaFrac(1) }
   const controls = (
     <div className="space-y-2">
       <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_auto_auto] @lg:items-end">
         <Select label="Part" value={target} disabled={!targets?.length || busy}
-          options={(targets ?? []).map((t) => ({ value: t.ref, label: `${t.name} · ${fmt(t.thickness_m * 1e3, 2)} mm`, group: t.kind === 'component' ? 'Plate-like components' : 'Heat-sink bases' }))} onChange={setTarget} />
+          options={(targets ?? []).map((t) => ({ value: t.ref, label: `${t.name} · ${fmt(t.thickness_m * 1e3, 2)} mm${t.model === 'block' ? ' · 3D' : ''}`, group: t.kind === 'component' ? 'Components' : 'Heat-sink bases' }))} onChange={pickTarget} />
         <div className="min-w-0">
-          <div className="mb-1 text-xs text-fg-muted">Grid</div>
-          <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />
+          <div className="mb-1 text-xs text-fg-muted">{model === 'block' ? 'Grid (cells)' : 'Grid'}</div>
+          {model === 'block'
+            ? <Segmented ariaLabel="Grid size in cells" size="sm" value={grid3} onChange={setGrid3} options={GRIDS_3D.map((g) => ({ ...g }))} />
+            : <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />}
         </div>
         <div className="min-w-0">
           <div className="mb-1 text-xs text-fg-muted">Coupling</div>
@@ -80,15 +133,39 @@ export function SpatialPanel() {
             <Segmented ariaLabel="Coupling with the network model" size="sm" value={coupling} onChange={setCoupling}
               options={[{ value: 'one_way', label: 'One-way', title: 'Field only; the network results are not changed' },
                 { value: 'two_way', label: 'Two-way', title: 'Feed the resolved spreading back into the network and iterate' }]} />
-          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title="A heat-sink base already carries a spreading resistance in the network">One-way only</div>}
+          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={model === 'block' ? 'Two-way coupling is available for the 2D plate model' : 'A heat-sink base already carries a spreading resistance in the network'}>One-way only</div>}
         </div>
       </div>
+      {tgt && (tgt.models.length > 1 || model === 'block') && (
+        <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[auto_minmax(0,1fr)] @lg:items-end">
+          <div className="min-w-0">
+            <div className="mb-1 text-xs text-fg-muted">Model</div>
+            {tgt.models.length > 1 ? (
+              <Segmented ariaLabel="Conduction model" size="sm" value={model} onChange={setModelPick}
+                options={[{ value: 'plate', label: '2D plate', title: 'In-plane conduction, uniform through the thickness' },
+                  { value: 'block', label: '3D block', title: 'Full 3D conduction, including through the thickness' }]} />
+            ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title="Thickness is more than 25 % of the smaller in-plane side: a 2D plate does not apply">3D block</div>}
+          </div>
+          {needsHeatInput && (
+            <Select label={heatInputRequired ? 'Heat enters through (required)' : 'Heat enters through'} value={hi ?? ''} disabled={busy}
+              options={[...(hi === null ? [{ value: '' as const, label: 'Choose…' }] : []), ...HEAT_INPUTS]} onChange={(v) => setHeatInput(v)} />
+          )}
+        </div>
+      )}
+      {model === 'block' && faceInput && (
+        <LayerStack face={hi!} layers={layers} onChange={setLayers} depth={stackDepth!} total={stackTotal} error={layerError}
+          areaFrac={areaFrac} onAreaFrac={setAreaFrac} disabled={busy} />
+      )}
       <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_auto] @lg:items-end">
-        <NumberField label="In-plane k" unit={U.kWmK} value={kOverride} allowEmpty min={0} minExclusive digits={4}
+        <NumberField label={model === 'block' ? (useLayers.length ? 'Body k (beyond the layers)' : 'Conductivity k') : 'In-plane k'} unit={U.kWmK} value={kOverride} allowEmpty min={0} minExclusive digits={4}
           placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
           onCommit={setKOverride} disabled={busy} />
-        <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !target || busy}
-          title={blockReason ?? 'Solve the 2D temperature field of the selected part'} onClick={() => runSpatial({ target, cells_long: Number(grid), k_inplane_w_mk: kOverride, coupling: mode })}>
+        <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !!missingInput || !target || busy}
+          title={blockReason ?? missingInput ?? `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`}
+          onClick={() => runSpatial(model === 'block'
+            ? { target, cells_long: 400, max_cells: Number(grid3), k_inplane_w_mk: kOverride, coupling: 'one_way', model, heat_input: hi,
+                layers: useLayers.map(({ key: _k, ...l }) => l), heat_area_fraction: faceInput ? areaFrac : 1 }
+            : { target, cells_long: Number(grid), k_inplane_w_mk: kOverride, coupling: mode, model })}>
           {mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
         </Button>
       </div>
@@ -96,21 +173,26 @@ export function SpatialPanel() {
   )
 
   return (
-    <ChartFrame title="Spatial field · 2D finite volume"
-      subtitle="In-plane temperature of one plate-like part, driven by the current steady run (sub-model)"
-      table={f ? { headers: ['Footprint', 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise vs plate mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
-        rows: f.footprints.map((p) => [p.name, p.coupling === 'heat_flow' ? 'imposed heat flow' : 'lumped temperature', fmt(p.heat_in_w, 3), degC(p.mean_temperature_k, 2), degC(p.max_temperature_k, 2),
+    <ChartFrame title="Spatial field · finite volume"
+      subtitle="Temperature inside one part (2D plate or 3D block), driven by the current steady run (sub-model)"
+      table={f ? { headers: ['Footprint', f.model === 'block' ? 'Face' : 'Coupling', 'Heat in (W)', 'Mean (°C)', 'Max (°C)', 'Rise vs part mean (K)', 'Spreading R (K/W)', 'Lumped spreading R (K/W)'],
+        rows: f.footprints.map((p) => [p.name, f.model === 'block' ? (p.faces ?? []).map((x) => FACE_NAME[x.face]).join(', ') : p.coupling === 'heat_flow' ? 'imposed heat flow' : 'lumped temperature', fmt(p.heat_in_w, 3), degC(p.mean_temperature_k, 2), degC(p.max_temperature_k, 2),
           fmt(p.rise_above_plate_mean_k, 2), fmtSig(p.spreading_resistance_k_w, 3), fmtSig(p.lumped_spreading_k_w, 3)]) } : undefined}>
       <div className="@container space-y-3">
         {controls}
-        {kOverride === null && tgt?.kind === 'component' && (
+        {kOverride === null && tgt?.kind === 'component' && model === 'plate' && (
           <p className="text-[11px] leading-snug text-fg-subtle">Boards: in-plane k is set by copper (roughly 15–60 W/m·K for multilayer boards with planes); leave empty to use the material value.</p>
         )}
         {mode === 'two_way' && (
           <p className="text-[11px] leading-snug text-fg-subtle">Two-way adds the resolved spreading resistance under each heat-feeding part to its connection and re-solves the network until the heat flows settle (typically 3–5 rounds). The stored steady run is not changed.</p>
         )}
         {targetsError && <p className="text-xs text-danger" role="alert">{targetsError}</p>}
-        {targets && !targets.length && <p className="text-xs text-fg-muted">No plate-like part in this design. Boards, plates (thickness ≤ 25 % of the smaller side) and heat-sink bases can be modelled.</p>}
+        {needsHeatInput && (
+          <p className="text-[11px] leading-snug text-fg-subtle">{heatInputRequired
+            ? 'This part has a junction-to-case resistance: its heat reaches the body at the case reference surface (exposed pad, tab or lid). Pick that face, or volumetric for a part that heats throughout.'
+            : 'Volumetric spreads the power uniformly through the body; pick a face if the heat enters there.'}</p>
+        )}
+        {targets && !targets.length && <p className="text-xs text-fg-muted">No part to model in this design. Add a component or a heat sink.</p>}
         {blockReason && (
           <div className="flex flex-wrap items-center gap-2 rounded-xs border border-line bg-panel-2 px-2.5 py-1.5 text-xs text-warn">
             <Icon.Warn size={12} /><span className="min-w-0 flex-1">{blockReason} The field takes its boundary conditions from it.</span>
@@ -120,7 +202,7 @@ export function SpatialPanel() {
         {error && <p className="rounded-xs border border-danger/40 px-2.5 py-1.5 text-xs text-danger" role="alert">{error}</p>}
         {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />Solving the field…</div>}
         {!f && !busy && !error && !blockReason && (
-          <p className="text-xs text-fg-muted">Solves steady 2D conduction across the part on a finite-volume grid, using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots under components and the spreading resistance the lumped model leaves out.</p>
+          <p className="text-xs text-fg-muted">Solves steady conduction inside the part on a finite-volume grid (2D for thin plates, 3D for thick parts), using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots, gradients and the spreading resistance the lumped model leaves out.</p>
         )}
         {f && (
           <div className={busy ? 'pointer-events-none opacity-60 transition-opacity' : ''} aria-busy={busy}>
@@ -129,13 +211,13 @@ export function SpatialPanel() {
             )}
             <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs">
               <span className="font-medium text-fg">{f.name}</span>
-              <span className="tabular-nums text-fg-muted">{f.cells[0]} × {f.cells[1]} cells · {fmt(f.size_m[0] * 1e3, 1)} × {fmt(f.size_m[1] * 1e3, 1)} × {fmt(f.thickness_m * 1e3, 2)} mm</span>
+              <span className="tabular-nums text-fg-muted">{f.model === 'block' ? '3D · ' : ''}{(f.cells_3d ?? f.cells).join(' × ')} cells · {fmt(f.size_m[0] * 1e3, 1)} × {fmt(f.size_m[1] * 1e3, 1)} × {fmt(f.thickness_m * 1e3, 2)} mm</span>
               <GridBadge f={f} />
               {f.target.startsWith('component:') && f.plane_axes.join('') === 'xy' && (
                 <span className="ml-auto"><Toggle label="Show on canvas" checked={fieldOverlay} onChange={setFieldOverlay} disabled={fieldStale} /></span>
               )}
             </div>
-            <FieldMap f={f} />
+            {f.model === 'block' && f.slices ? <BlockViews f={f} /> : <FieldMap f={f} />}
             {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
             <FieldStats f={f} />
             {(f.warnings.length > 0 || f.notes.length > 0) && (
@@ -208,9 +290,21 @@ function FieldStats({ f }: { f: SpatialResult }) {
   const items: [string, string][] = [
     ['Min / mean / max', `${degC(s.min_k)} / ${degC(s.mean_k)} / ${degC(s.max_k)} °C`],
     ['Lumped node', `${degC(s.lumped_temperature_k)} °C (mean ${s.mean_minus_lumped_k >= 0 ? '+' : ''}${fmt(s.mean_minus_lumped_k, 2)} K)`],
-    ['Hot spot', `${f.plane_axes[0]} ${fmt(s.hotspot_m[0] * 1e3, 1)}, ${f.plane_axes[1]} ${fmt(s.hotspot_m[1] * 1e3, 1)} mm`],
+    ['Hot spot', s.hotspot_3d_m ? `x ${fmt(s.hotspot_3d_m[0] * 1e3, 1)}, y ${fmt(s.hotspot_3d_m[1] * 1e3, 1)}, z ${fmt(s.hotspot_3d_m[2] * 1e3, 1)} mm`
+      : `${f.plane_axes[0]} ${fmt(s.hotspot_m[0] * 1e3, 1)}, ${f.plane_axes[1]} ${fmt(s.hotspot_m[1] * 1e3, 1)} mm`],
     ['Energy balance', `${s.energy_balance_error.toExponential(1)} rel.`],
   ]
+  if (f.model === 'block') {
+    if (s.through_thickness_max_k !== undefined) items.push([`Across thinnest side (${s.thinnest_axis})`, `up to ${fmt(s.through_thickness_max_k, 2)} K`])
+    const frac = f.heat_area_fraction ?? 1
+    items.push(['Heat input', (f.heat_input == null ? 'none (no power)' : f.heated_layer ? `heated layer (${f.heated_layer.name})` : f.heat_input === 'volume' ? 'volumetric' : `${f.heat_input} face`)
+      + (frac < 1 ? `, ${fmt(frac * 100, 0)} % patch` : '')])
+    if (f.layers?.length) items.push(['Layers', `${f.layers.length} from the ${f.heat_input} face`])
+    if (f.heated_layer) {
+      items.push([`${f.heated_layer.name} max / mean`, `${degC(f.heated_layer.max_k)} / ${degC(f.heated_layer.mean_k)} °C`])
+      if (f.heated_layer.lumped_junction_k != null) items.push(['Lumped junction', `${degC(f.heated_layer.lumped_junction_k)} °C (case + P·R_jc)`])
+    }
+  }
   return (
     <>
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs @xl:grid-cols-4">
@@ -222,7 +316,7 @@ function FieldStats({ f }: { f: SpatialResult }) {
           <tbody>
             {f.footprints.map((p) => (
               <tr key={p.ref}>
-                <td className="border-b border-line px-2 py-1 text-fg">{p.name}<span className="ml-1 text-fg-subtle" title={p.coupling === 'heat_flow' ? 'Lumped heat flow imposed over the footprint' : 'Held at the lumped temperature of this part'}>{p.coupling === 'heat_flow' ? 'flux' : 'temp.'}</span></td>
+                <td className="border-b border-line px-2 py-1 text-fg">{p.name}<span className="ml-1 text-fg-subtle" title={p.coupling === 'heat_flow' ? 'Lumped heat flow imposed over the footprint' : 'Held at the lumped temperature of this part'}>{p.coupling === 'heat_flow' ? 'flux' : 'temp.'}{p.faces?.length ? ` · ${p.faces.map((x) => FACE_NAME[x.face]).join(', ')}` : ''}</span></td>
                 <td className="border-b border-line px-2 py-1 text-right">{fmt(p.heat_in_w, 2)} W</td>
                 <td className="border-b border-line px-2 py-1 text-right">{degC(p.mean_temperature_k)} °C</td>
                 <td className="border-b border-line px-2 py-1 text-right">{degC(p.max_temperature_k)} °C</td>
@@ -238,6 +332,84 @@ function FieldStats({ f }: { f: SpatialResult }) {
 }
 
 // ---------------------------------------------------------------------------------------
+function LayerStack({ face, layers, onChange, depth, total, error, areaFrac, onAreaFrac, disabled }: {
+  face: HeatInput; layers: LayerRow[]; onChange: (l: LayerRow[]) => void; depth: number; total: number; error: string | null
+  areaFrac: number; onAreaFrac: (v: number) => void; disabled?: boolean
+}) {
+  const set = (key: number, patch: Partial<LayerSpec>) => onChange(layers.map((l) => (l.key === key ? { ...l, ...patch } : patch.heated ? { ...l, heated: false } : l)))
+  const add = (v: string) => {
+    const p = LAYER_PRESETS.find((x) => x.value === v)
+    if (!p) return
+    const next = layers.map((l) => (p.layer.heated ? { ...l, heated: false } : l))
+    onChange([...next, { ...p.layer, key: ++layerKey }])
+  }
+  const heated = layers.find((l) => l.heated)
+  return (
+    <fieldset className="rounded-xs border border-line p-2.5" disabled={disabled}>
+      <legend className="px-1 text-xs text-fg-muted">Internal layers · from the {face} face inward</legend>
+      {layers.length > 0 ? (
+        <div role="table" aria-label="Internal layers" className="space-y-1.5">
+          <div role="row" className="grid grid-cols-[minmax(0,1fr)_84px_84px_60px_28px] gap-1.5 text-[11px] text-fg-subtle">
+            <span role="columnheader">Layer</span><span role="columnheader">Thickness</span><span role="columnheader">k</span>
+            <span role="columnheader">Heat</span><span role="columnheader" className="sr-only">Remove</span>
+          </div>
+          {layers.map((l, i) => (
+            <div role="row" key={l.key} className="grid grid-cols-[minmax(0,1fr)_84px_84px_60px_28px] items-center gap-1.5">
+              <TextField ariaLabel={`Layer ${i + 1} name`} value={l.name} onCommit={(v) => set(l.key, { name: v })} />
+              <NumberField inline ariaLabel={`${l.name} thickness`} unit={U.mm} value={l.thickness_m} min={0} minExclusive digits={4}
+                onCommit={(v) => v !== null && set(l.key, { thickness_m: v })} />
+              <NumberField inline ariaLabel={`${l.name} conductivity`} unit={U.kWmK} value={l.k_w_mk} min={0} minExclusive digits={4}
+                onCommit={(v) => v !== null && set(l.key, { k_w_mk: v })} />
+              <button type="button" aria-pressed={!!l.heated} onClick={() => set(l.key, { heated: !l.heated })}
+                title={l.heated ? 'The component power is generated in this layer (die). Click to clear.' : 'Generate the component power in this layer (die)'}
+                className={`h-7 w-full rounded-xs border px-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${l.heated ? 'border-warn/50 bg-warn/10 text-warn' : 'border-line-strong text-fg-muted hover:bg-panel-2 hover:text-fg'}`}>
+                {l.heated ? 'Heated' : 'Heat'}
+              </button>
+              <IconButton type="button" label={`Remove ${l.name}`} onClick={() => onChange(layers.filter((x) => x.key !== l.key))}><Icon.Trash size={12} /></IconButton>
+            </div>
+          ))}
+          <div className={`text-[11px] tabular-nums ${error ? 'text-danger' : 'text-fg-subtle'}`} role={error ? 'alert' : undefined}>
+            {error ?? `${fmt(total * 1e3, 3)} of ${fmt(depth * 1e3, 3)} mm; the rest is the component material.${heated ? ` Power generated in ${heated.name}.` : ' Power enters at the face.'}`}
+          </div>
+        </div>
+      ) : (
+        <p className="text-[11px] leading-snug text-fg-subtle">None: the body is one material. Add the tab, die attach and die to see die temperatures and how the tab spreads the heat.</p>
+      )}
+      <div className="mt-2 grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_minmax(0,160px)] @lg:items-end">
+        <Select label="Add layer" value="" onChange={add} disabled={disabled || layers.length >= 8}
+          options={[{ value: '', label: layers.length >= 8 ? 'Up to 8 layers' : 'Choose a layer…' }, ...LAYER_PRESETS.map(({ value, label }) => ({ value, label }))]} />
+        <NumberField label="Heated area" unit={U.pct} value={areaFrac} min={1} max={100} digits={3}
+          hint="Centred patch, same aspect ratio as the face" onCommit={(v) => onAreaFrac(v === null ? 1 : v)} />
+      </div>
+      <p className="mt-1.5 text-[11px] text-fg-subtle">Presets use typical conductivities; take thicknesses from the package drawing.</p>
+    </fieldset>
+  )
+}
+
+function BlockViews({ f }: { f: SpatialResult }) {
+  const [id, setId] = useState<SpatialSlice['id']>('top')
+  const v = f.slices!.find((x) => x.id === id) ?? f.slices![0]
+  const view = useMemo<SpatialResult>(() => {
+    const h = f.stats.hotspot_3d_m!
+    const nz = f.cells_3d![2]
+    const z0 = f.slices!.find((x) => x.id === 'xz')!.origin_m[1]
+    const k = Math.min(nz - 1, Math.floor(((h[2] - z0) / f.thickness_m) * nz)) // cell layer holding the hot spot
+    const layer: Record<string, number> = { top: nz - 1, mid: Math.floor(nz / 2), bottom: 0 }
+    const hot = v.id === 'xz' ? [h[0], h[2]] : v.id === 'yz' ? [h[1], h[2]] : layer[v.id] === k ? [h[0], h[1]] : null
+    const fps = v.face ? f.footprints.flatMap((p) => (p.faces ?? []).filter((x) => x.face === v.face).map((x) => ({ ...p, rect_m: x.rect_m }))) : []
+    return { ...f, ...v, footprints: fps, stats: { ...f.stats, hotspot_m: hot as [number, number] } }
+  }, [f, v])
+  return (
+    <div>
+      <div className="mb-1.5 flex flex-wrap items-center gap-2">
+        <Segmented ariaLabel="Slice of the 3D field" size="sm" value={id} onChange={setId} options={SLICES} />
+        <span className="text-[11px] text-fg-muted">{v.label}</span>
+      </div>
+      <FieldMap f={view} />
+    </div>
+  )
+}
+
 function FieldMap({ f }: { f: SpatialResult }) {
   const [ref, W] = useWidth<HTMLDivElement>()
   const [probe, setProbe] = useState<{ i: number; j: number } | null>(null)
@@ -278,7 +450,7 @@ function FieldMap({ f }: { f: SpatialResult }) {
     const p = probe ?? { i: Math.floor(nx / 2), j: Math.floor(ny / 2) }
     const mv: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }
     if (e.key === 'Escape') { setProbe(null); return }
-    if (e.key === 'Home') { // jump to the hot spot
+    if (e.key === 'Home' && hot) { // jump to the hot spot
       e.preventDefault()
       setProbe({ i: Math.min(nx - 1, Math.floor(((hot[0] - f.origin_m[0]) / lx) * nx)), j: Math.min(ny - 1, Math.floor(((hot[1] - f.origin_m[1]) / ly) * ny)) })
       return
@@ -295,7 +467,7 @@ function FieldMap({ f }: { f: SpatialResult }) {
   return (
     <div ref={ref}>
       <svg ref={svgRef} width={W} height={H} tabIndex={0} role="img" className="rounded-xs outline-none focus-visible:ring-2 focus-visible:ring-accent"
-        aria-label={`Temperature field of ${f.name}: ${degC(lo)} to ${degC(hi)} °C, hot spot at ${f.plane_axes[0]} ${fmt(hot[0] * 1e3, 1)} mm, ${f.plane_axes[1]} ${fmt(hot[1] * 1e3, 1)} mm. Focus and use the arrow keys to read temperatures; Home jumps to the hot spot.`}
+        aria-label={`Temperature field of ${f.name}: ${degC(lo)} to ${degC(hi)} °C${hot ? `, hot spot at ${f.plane_axes[0]} ${fmt(hot[0] * 1e3, 1)} mm, ${f.plane_axes[1]} ${fmt(hot[1] * 1e3, 1)} mm` : ''}. Focus and use the arrow keys to read temperatures${hot ? '; Home jumps to the hot spot' : ''}.`}
         onPointerMove={onMove} onPointerLeave={() => setProbe(null)} onKeyDown={onKey} onBlur={() => setProbe(null)}>
         <image href={url} x={ox} y={T} width={pw} height={ph} preserveAspectRatio="none" style={{ imageRendering: nx >= 80 ? 'auto' : 'pixelated' }} />
         {isoSegs.map(({ v, segs }) => <path key={v} d={isoPath(segs)} fill="none" strokeWidth={0.75} style={{ stroke: 'var(--color-bg)', strokeOpacity: 0.55 }} pointerEvents="none" />)}
@@ -309,10 +481,10 @@ function FieldMap({ f }: { f: SpatialResult }) {
             </g>
           )
         })}
-        <g pointerEvents="none">
+        {hot && <g pointerEvents="none">
           <circle cx={sx(hot[0])} cy={sy(hot[1])} r={5} fill="none" strokeWidth={3} style={{ stroke: 'var(--color-bg)' }} />
           <circle cx={sx(hot[0])} cy={sy(hot[1])} r={5} fill="none" strokeWidth={1.25} style={{ stroke: 'var(--color-fg)' }} />
-        </g>
+        </g>}
         <rect x={ox} y={T} width={pw} height={ph} fill="none" style={{ stroke: 'var(--color-line-strong)' }} pointerEvents="none" />
         {probe && (
           <g pointerEvents="none">
@@ -344,10 +516,10 @@ function FieldMap({ f }: { f: SpatialResult }) {
       <div className="mt-1 flex min-h-4 flex-wrap items-center gap-x-3 text-[11px] text-fg-muted" aria-live="polite">
         {probe ? (
           <span className="tabular-nums text-fg">{f.plane_axes[0]} {fmt(probeX * 1e3, 1)} mm · {f.plane_axes[1]} {fmt(probeY * 1e3, 1)} mm · <b className="font-medium">{degC(probeT, 2)} °C</b></span>
-        ) : <span>Hover the map, or focus it and use the arrow keys, to read temperatures (Home: hot spot).</span>}
+        ) : <span>Hover the map, or focus it and use the arrow keys, to read temperatures{hot ? ' (Home: hot spot)' : ''}.</span>}
         <span className="ml-auto flex items-center gap-3 text-fg-subtle">
-          <span className="flex items-center gap-1"><svg width="14" height="8" aria-hidden><line x1="0" y1="4" x2="14" y2="4" strokeWidth="1" strokeDasharray="4 3" style={{ stroke: 'var(--color-fg)' }} /></svg>footprint</span>
-          <span className="flex items-center gap-1"><svg width="10" height="10" aria-hidden><circle cx="5" cy="5" r="3.5" fill="none" strokeWidth="1.25" style={{ stroke: 'var(--color-fg)' }} /></svg>hot spot</span>
+          {f.footprints.length > 0 && <span className="flex items-center gap-1"><svg width="14" height="8" aria-hidden><line x1="0" y1="4" x2="14" y2="4" strokeWidth="1" strokeDasharray="4 3" style={{ stroke: 'var(--color-fg)' }} /></svg>footprint</span>}
+          {hot && <span className="flex items-center gap-1"><svg width="10" height="10" aria-hidden><circle cx="5" cy="5" r="3.5" fill="none" strokeWidth="1.25" style={{ stroke: 'var(--color-fg)' }} /></svg>hot spot</span>}
           {levels.length > 1 && <span>isotherms every {fmt(levels[1] - levels[0], levels[1] - levels[0] < 1 ? 2 : 1)} K</span>}
         </span>
       </div>

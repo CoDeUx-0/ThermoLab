@@ -73,6 +73,20 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
   - Stale field: `warn` line, and the field is hidden on the canvas.
   - No eligible part: explanatory text.
 - **Grid badge**: `ok` when the estimated error is ≤ 0.5 K, otherwise `warn`.
+- **3D block** results:
+  - **Model**: a segmented control (2D plate / 3D block), shown only when both apply. When only the block applies, it is static text.
+  - **Heat input**: a select labelled "(required)" when the part has R_jc. Until a face is chosen it shows "Choose…", Solve is disabled, and the button title gives the reason. A one-line explanation sits under the controls.
+  - **Slice switcher**: a segmented control (Top · Mid · Bottom · x–z · y–z) with the slice label beside it. All slices share the block's min–max range.
+  - **Footprints and hot spot**: footprints are drawn only on the layer of the face they lie on. The hot-spot ring is drawn only on the slice that contains it; the legend and the Home key follow.
+  - Coupling shows "One-way only" with a tooltip that gives the reason.
+  - **Grid**: for 3D the presets are cell budgets (20k · 60k · 150k), so the label is the real size.
+  - **Internal layers**: a bordered fieldset titled "Internal layers · from the <face> face inward", shown when the heat enters through a face.
+    - Row columns, fixed so rows align: name · thickness (mm) · k · Heat toggle · remove.
+    - The Heat toggle is an `aria-pressed` button, `warn`-tinted when on. Only one layer can be heated.
+    - Under the rows: a running total vs the part depth. It turns into a `danger` alert when the stack is too thick, and Solve is then disabled with that reason.
+    - Empty state: one line explaining what layers add.
+    - Add layer: a select of typical-property presets. A footnote says thicknesses come from the package drawing.
+    - Heated area: % field with the hint "Centred patch, same aspect ratio as the face".
 - **Coupling control**:
   - A segmented One-way / Two-way control. Heat-sink bases show "One-way only" with a tooltip explaining why.
   - The primary button reads "Solve coupled" in two-way mode.
@@ -96,3 +110,5 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — Field map uses its own colour range, while the canvas overlay uses the shared range. Rationale: the map is for reading gradients; the canvas is for comparing parts.
 - 2026-11-28 — Two-way coupling results live in the spatial run, not the steady run. Rationale: the inputs are identical, so overwriting the steady run would break the input-hash contract and make the headline numbers depend on which part was last refined.
 - 2026-11-28 — A spatial field is shown only when it was solved from the steady run on screen and the inputs are unchanged (spec §7.3). Fields are never interpolated from lumped nodes.
+- 2026-11-28 — Internal layers and the heated patch are sub-model inputs stored with the spatial run request, not component properties. Rationale: they are a refinement study of one part; keeping them out of the project leaves the steady input hash and every other result unchanged.
+- 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.

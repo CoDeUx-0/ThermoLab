@@ -533,7 +533,7 @@ export function Canvas2D({ resultsMode = false }: { resultsMode?: boolean }) {
 
       {/* legend */}
       {showResults && tRange && <Legend lo={tRange.lo} hi={tRange.hi} stale={stale} title="Component temperature"
-        note={field ? `Lumped body temperatures (one colour per part), except ${field.name}: solved 2D field (${field.cells[0]} × ${field.cells[1]} cells).`
+        note={field ? `Lumped body temperatures (one colour per part), except ${field.name}: ${field.model === 'block' ? `top cell layer of its solved 3D field (${field.cells_3d?.join(' × ')} cells)` : `solved 2D field (${field.cells[0]} × ${field.cells[1]} cells)`}.`
           : 'Lumped body temperatures — one colour per component; no spatial field is implied.'} />}
 
       {/* hover tooltip */}

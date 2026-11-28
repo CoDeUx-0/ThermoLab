@@ -49,16 +49,24 @@ class SpatialError(ValueError):
     pass
 
 
+PLATE_RATIO = 0.1   # thickness / smaller in-plane side up to which the 2D thin-plate model is the default
+PLATE_LIMIT = 0.25  # beyond this the plate model is not offered at all
+
+
 def spatial_targets(project: Project) -> list[dict]:
-    """Parts that can be modelled as a plate: components thin in z and heat-sink bases."""
+    """Parts that can be modelled: components (2D plate when thin, 3D block otherwise) and heat-sink bases.
+    `models` lists the admissible models, `model` the default."""
     out = []
     for c in project.components:
         t = c.size_m.z
         span = min(c.size_m.x, c.size_m.y)
-        if span > 0 and t / span <= 0.25:
-            out.append({"ref": f"component:{c.id}", "name": c.name, "kind": "component", "thickness_m": t})
+        ratio = t / span if span > 0 else float("inf")
+        models = (["plate"] if ratio <= PLATE_LIMIT else []) + ["block"]
+        out.append({"ref": f"component:{c.id}", "name": c.name, "kind": "component", "thickness_m": t,
+                    "model": "plate" if ratio <= PLATE_RATIO else "block", "models": models})
     for h in project.heat_sinks:
-        out.append({"ref": f"heatsink:{h.id}", "name": h.name, "kind": "heatsink", "thickness_m": h.base_thickness_m})
+        out.append({"ref": f"heatsink:{h.id}", "name": h.name, "kind": "heatsink", "thickness_m": h.base_thickness_m,
+                    "model": "plate", "models": ["plate"]})
     return out
 
 
@@ -91,18 +99,31 @@ def _k_desc(m, k_override, kdep):
 
 
 def spatial_analysis(project: Project, steady: dict, target: str, cells_long: int = 100,
-                     k_inplane_w_mk: float | None = None) -> dict:
+                     k_inplane_w_mk: float | None = None, model: str = "auto", heat_input: str | None = None,
+                     layers: list[dict] | None = None, heat_area_fraction: float = 1.0,
+                     max_cells: int | None = None) -> dict:
     if steady.get("status") != "converged":
         raise SpatialError("the spatial sub-model needs a converged steady-state solution")
     if k_inplane_w_mk is not None and not k_inplane_w_mk > 0:
         raise SpatialError("in-plane conductivity must be positive")
     T = {n["id"]: n["temperature_k"] for n in steady["nodes"]}
     labels = {n["id"]: n["label"] for n in steady["nodes"]}
-    if target not in {t["ref"] for t in spatial_targets(project)}:
-        if target.startswith("component:") and any(f"component:{c.id}" == target for c in project.components):
-            raise SpatialError("this component is not plate-like (thickness more than 25 % of its smaller "
-                               "in-plane side); a 2D plate model does not apply")
+    tg = next((t for t in spatial_targets(project) if t["ref"] == target), None)
+    if tg is None:
         raise SpatialError(f"unknown spatial target '{target}'")
+    model = tg["model"] if model == "auto" else model
+    if model not in tg["models"]:
+        raise SpatialError(f"{tg['name']}: the {model} model does not apply"
+                           + (" (thickness more than 25 % of its smaller in-plane side)" if model == "plate" else ""))
+    if model == "block":
+        from .spatial3d import Spatial3DError, block_analysis
+        try:
+            return block_analysis(project, steady, target.partition(":")[2], cells_long, k_inplane_w_mk, heat_input,
+                                  layers, heat_area_fraction, max_cells)
+        except Spatial3DError as exc:
+            raise SpatialError(str(exc)) from exc
+    if layers or heat_area_fraction < 1:
+        raise SpatialError("internal layers and a heated patch apply to the 3D block model")
     kind, _, ref = target.partition(":")
     if kind == "component":
         return _component_plate(project, steady, T, labels, ref, cells_long, k_inplane_w_mk)
@@ -364,7 +385,7 @@ def _finish(pp, footprints, node, name, T, axes, origin, assumptions):
     heat_in = (float(np.clip(src, 0, None).sum() * cell_area) + sum(max(0.0, -q) for q in load_heat)
                + sum(max(0.0, -v) for v in sol.edge_heat_w.values()))
     return {
-        "type": "spatial",
+        "type": "spatial", "model": "plate",
         "status": "converged" if sol.converged else "failed",
         "target": node, "name": name,
         "method": "Cell-centred finite volume, 5-point stencil, harmonic-mean face conductivity; sparse direct "
@@ -401,8 +422,11 @@ def coupled_spatial_analysis(project: Project, steady: dict, target: str, cells_
     if not target.startswith("component:"):
         raise SpatialError("two-way coupling applies to boards and plates; a heat-sink base already carries a "
                            "spreading resistance (Lee et al. 1995) in the network")
+    tg = next((t for t in spatial_targets(project) if t["ref"] == target), None)
+    if tg is None or "plate" not in tg["models"]:
+        raise SpatialError("two-way coupling is available for board and plate (2D) models only")
     base = steady
-    field = spatial_analysis(project, steady, target, cells_long, k_inplane_w_mk)
+    field = spatial_analysis(project, steady, target, cells_long, k_inplane_w_mk, "plate")
     extra: dict[str, float] = {}
     history = []
     converged = False
@@ -431,7 +455,7 @@ def coupled_spatial_analysis(project: Project, steady: dict, target: str, cells_
         cur = run_steady(project, extra)
         if cur["status"] != "converged":
             raise SpatialError("the network did not converge with the coupled spreading resistances")
-        field = spatial_analysis(project, cur, target, cells_long, k_inplane_w_mk)
+        field = spatial_analysis(project, cur, target, cells_long, k_inplane_w_mk, "plate")
 
     def temps(res):
         return {c["id"]: c for c in res["components"]}
