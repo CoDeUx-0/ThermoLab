@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { C0, degC, fmt } from '../lib/units'
 import { transientFootprints, transientStats, type SpatialResult, type SpatialSlice } from '../types/results'
 import { LineChart } from './charts'
-import { FieldMap, timeUnit } from './SpatialField'
+import { FieldMap, stepsText, timeUnit } from './SpatialField'
 import { Button, Icon, Segmented } from './ui'
 
 const SLICE_OPTS: { value: SpatialSlice['id']; label: string; title: string }[] = [
@@ -68,7 +68,7 @@ export function TransientBlockView({ f }: { f: SpatialResult }) {
     }
   }
   items.push(
-    ['Time steps', `${f.time!.field_steps} × ${fmt(f.time!.field_step_s, f.time!.field_step_s < 1 ? 2 : 0)} s${f.time!.field_step_s > f.time!.lumped_step_s ? ` (lumped ${fmt(f.time!.lumped_step_s, f.time!.lumped_step_s < 1 ? 2 : 0)} s)` : ''}`],
+    ['Time steps', stepsText(f.time!)],
     ['Energy balance', `${s.energy_balance_error.toExponential(1)} rel. (worst step)`],
   )
   if (f.elapsed_s != null) items.push(['Solve time', `${fmt(f.elapsed_s, 1)} s`])

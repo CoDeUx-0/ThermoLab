@@ -114,6 +114,29 @@ def field_pair_ends(ends: list[int], starts: list[int]) -> list[int]:
     return out
 
 
+def field_schedule(tc, max_field_steps: int, adaptive: bool = True) -> dict:
+    """Field-step schedule of a co-stepped transient (shared by the 2D plate and the 3D block fields): nsteps lumped
+    steps, base field step m lumped steps (a uniform run takes at most max_field_steps), the schedule events and,
+    when adaptive, the ramped steps after each event (field_step_ends). If the ramps would push the total above
+    2 x max_field_steps, the ramp is doubled until it fits, else the steps are uniform. `end_set`: lumped step indices
+    ending a field step; `pair_ends`: those ending a step of the comparison run (field_pair_ends)."""
+    nsteps = int(math.ceil(tc.duration_s / tc.time_step_s - 1e-9))
+    m = max(1, int(math.ceil(nsteps / max_field_steps)))
+    events = schedule_events(tc, tc.duration_s)
+    # the lumped step before the first one that sees each event (backward Euler takes end-of-step data)
+    starts = sorted({max(0, int(math.ceil(te / tc.time_step_s - 1e-9)) - 1) for te in events})
+    ramp = RAMP if adaptive and m > 1 else None
+    ends = field_step_ends(nsteps, m, starts, ramp)
+    while ramp and len(ends) > 2 * max_field_steps:  # keep the total bounded: ramp up faster, else uniform
+        ramp = 2 * ramp if ramp < 1 else None
+        ends = field_step_ends(nsteps, m, starts, ramp)
+    adaptive_used = ramp is not None
+    if not adaptive_used:
+        starts = []
+    return {"nsteps": nsteps, "m": m, "events": events, "ramp": ramp, "adaptive": adaptive_used, "starts": starts,
+            "ends": ends, "end_set": set(ends), "pair_ends": set(field_pair_ends(ends, starts))}
+
+
 def encode_frames(frames: list[tuple[float, np.ndarray]], lo_run: float, hi_run: float) -> list[dict]:
     """Frames as uint16 codes (see the module docstring); NaN cells are removed cells."""
     scale = min(FRAME_STEP_K, max((hi_run - lo_run) / (U16_NULL - 1), 1e-9))
@@ -168,20 +191,9 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
     node, name, cap_total, power_at, problem, caps = (tp["node"], tp["name"], tp["cap_total"], tp["power_at"],
                                                       tp["problem"], tp["caps"])
     T_init = tc.initial_temperature_k if tc.initial_temperature_k is not None else project.environment.ambient_temperature_k
-    nsteps = int(math.ceil(tc.duration_s / tc.time_step_s - 1e-9))
-    m = max(1, int(math.ceil(nsteps / max_field_steps)))
-    events = schedule_events(tc, tc.duration_s)
-    # the lumped step before the first one that sees each event (backward Euler takes end-of-step data)
-    starts = sorted({max(0, int(math.ceil(te / tc.time_step_s - 1e-9)) - 1) for te in events})
-    ramp = RAMP if adaptive and m > 1 else None
-    ends = field_step_ends(nsteps, m, starts, ramp)
-    while ramp and len(ends) > 2 * max_field_steps:  # keep the total bounded: ramp up faster, else uniform
-        ramp = 2 * ramp if ramp < 1 else None
-        ends = field_step_ends(nsteps, m, starts, ramp)
-    adaptive_used = ramp is not None
-    if not adaptive_used:
-        starts = []
-    end_set, pair_ends = set(ends), set(field_pair_ends(ends, starts))
+    sch = field_schedule(tc, max_field_steps, adaptive)
+    nsteps, m, events, ramp, adaptive_used = sch["nsteps"], sch["m"], sch["events"], sch["ramp"], sch["adaptive"]
+    end_set, pair_ends = sch["end_set"], sch["pair_ends"]
 
     st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "n": 0, "t_last": 0.0, "t_half": 0.0}
     rec: dict = {"t": [], "lumped": [], "fields": [], "max": [], "mean": [], "min": [], "fp_mean": [], "fp_max": [],

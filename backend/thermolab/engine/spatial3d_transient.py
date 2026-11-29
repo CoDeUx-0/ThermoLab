@@ -17,17 +17,21 @@ instant. A heated die layer in the block has the heat capacity of its share of t
 given), so the field's die can lag the lumped junction when the power changes quickly.
 
 With the same step as the lumped model and k -> infinity the block mean reproduces the lumped temperature
-history (tested). Runs are capped at MAX_FIELD_STEPS_3D field steps (the field steps every m lumped steps,
-with the boundary data at the end of each field step) and at MAX_CELLS_T cells (default DEFAULT_CELLS_T).
+history (tested). Runs are limited to MAX_CELLS_T cells (default DEFAULT_CELLS_T) and to a base of
+MAX_FIELD_STEPS_3D field steps: a larger request is capped (stated in the result's notes). The field-step schedule
+is the 2D plate transient's (spatial_transient.field_schedule): a base step of m lumped steps with the boundary
+data at the end of each field step, refined after t = 0 and every power / fan schedule event (restart at one
+lumped step, then clamp(RAMP x time since the event, dt, m dt) in equal pairs), at most 2 x max_field_steps steps
+in all, uniform if the ramps do not fit.
 
 Error estimates, both reported: grid (the same run on half the cells in each direction, Richardson for a
-second-order scheme: difference / 3) and time step (the same grid stepped at twice the field step; backward
-Euler is first order, so the difference estimates the error of the finer run).
+second-order scheme: difference / 3) and time step (the same grid stepped with the field steps merged in
+consecutive pairs, the pairing restarting at each event, compared at their common times; backward Euler is first
+order, so the largest difference estimates the error of the finer run).
 """
 
 from __future__ import annotations
 
-import math
 import time
 
 import numpy as np
@@ -39,6 +43,7 @@ from .errors import Cancelled, ModelError, SolverError
 from .solver import TransientSettings, solve_transient
 from .spatial import C0, SpatialError, _k_desc, spatial_targets
 from .spatial3d import Spatial3DError, _rect_abs, block_problem, block_setup, coarse_problem
+from .spatial_transient import field_schedule
 
 MAX_FIELD_STEPS_3D = 200
 MAX_FRAMES_3D = 21
@@ -53,8 +58,10 @@ def _r(a: np.ndarray, d: int = 3) -> list:
 def transient_block_analysis(project: Project, target: str, cells_long: int = 400, k_override: float | None = None,
                              heat_input: str | None = None, layers: list[dict] | None = None,
                              heat_area_fraction: float = 1.0, max_cells: int | None = None,
-                             max_field_steps: int = MAX_FIELD_STEPS_3D, *, progress=None, should_cancel=None) -> dict:
-    """`progress(fraction, phase)` / `should_cancel()`: as in spatial_transient.transient_spatial_analysis."""
+                             max_field_steps: int = MAX_FIELD_STEPS_3D, adaptive: bool = True, *, progress=None,
+                             should_cancel=None) -> dict:
+    """`max_field_steps` above MAX_FIELD_STEPS_3D is capped (and said so in the notes). `adaptive=False` gives uniform
+    field steps. `progress(fraction, phase)` / `should_cancel()`: as in spatial_transient.transient_spatial_analysis."""
     t_start = time.perf_counter()
     if k_override is not None and not k_override > 0:
         raise SpatialError("conductivity must be positive")
@@ -62,7 +69,8 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
     if not 1000 <= max_cells <= MAX_CELLS_T:
         raise SpatialError(f"transient 3D fields allow a cell budget of 1,000 to {MAX_CELLS_T:,} cells "
                            "(one 3D solve per time step)")
-    max_field_steps = int(min(max(1, max_field_steps), MAX_FIELD_STEPS_3D))
+    requested_steps = int(max_field_steps)
+    max_field_steps = int(min(max(1, requested_steps), MAX_FIELD_STEPS_3D))
     tg = next((t for t in spatial_targets(project) if t["ref"] == target), None)
     if tg is None:
         raise SpatialError(f"unknown spatial target '{target}'")
@@ -93,8 +101,9 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         raise SpatialError(str(exc)) from exc
     nx, ny, nz = S.nx, S.ny, S.nz
     T_init = tc.initial_temperature_k if tc.initial_temperature_k is not None else project.environment.ambient_temperature_k
-    nsteps = int(math.ceil(tc.duration_s / tc.time_step_s - 1e-9))
-    m = max(1, int(math.ceil(nsteps / max_field_steps)))
+    sch = field_schedule(tc, max_field_steps, adaptive)
+    nsteps, m, events, ramp, adaptive_used = sch["nsteps"], sch["m"], sch["events"], sch["ramp"], sch["adaptive"]
+    end_set, pair_ends = sch["end_set"], sch["pair_ends"]
     jnode = f"junction:{cid}"
 
     def power_at(t: float) -> float:
@@ -114,11 +123,11 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
 
     layer_of = {"zmin": lambda F: F[0], "zmax": lambda F: F[-1], "ymin": lambda F: F[:, 0, :],
                 "ymax": lambda F: F[:, -1, :], "xmin": lambda F: F[:, :, 0], "xmax": lambda F: F[:, :, -1]}
-    st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "t_last": 0.0, "t_half": 0.0,
-          "cache_f": {}, "cache_h": {}}  # kept factors (CG preconditioners) of the fine and the 2-step runs
+    st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "n": 0, "t_last": 0.0, "t_half": 0.0,
+          "cache_f": {}, "cache_h": {}, "cache_c": {}}  # kept factors (CG preconditioners): fine, comparison, coarse
     rec: dict = {"t": [], "lumped": [], "junction": [], "fields": [], "max": [], "mean": [], "min": [], "die_max": [],
                  "fp_mean": [], "fp_max": [], "balance": [], "grid": [], "dt": [], "power": [], "coupling": [],
-                 "cg": [], "solve_s": 0.0}
+                 "cg": [], "solve_s": 0.0, "h": [], "h_half": [], "dt_t": []}
     meta: dict = {}
 
     def on_step(t: float, h: float, T: dict, G: list) -> None:
@@ -126,9 +135,11 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
             raise Cancelled()
         if progress is not None:
             progress(min(1.0, t / tc.duration_s), "Stepping the lumped model and the 3D field")
-        step = round(t / tc.time_step_s) if h > 0 else 0
-        last = h > 0 and t >= tc.duration_s - 1e-12
-        if h > 0 and step % m and not last:
+        if h > 0:
+            st["n"] += 1
+        step = st["n"]
+        last = h > 0 and (step >= nsteps or t >= tc.duration_s - 1e-12)
+        if h > 0 and step not in end_set and not last:
             return
         pp, fps, uniform = problem(t, T, G)
         if not meta:
@@ -141,20 +152,23 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
             t0 = time.perf_counter()
             try:
                 s = fv3d.step_block(pp, st["fine"], C_f, dt, st["cache_f"])
-                sc = fv3d.step_block(coarse_problem(S, pp, power_at(t)), st["coarse"], C_c, dt)
+                sc = fv3d.step_block(coarse_problem(S, pp, power_at(t)), st["coarse"], C_c, dt, st["cache_c"],
+                                     direct_max=0)
             except ValueError as exc:
                 raise SpatialError(f"{P.name} at t = {t:g} s: {exc}") from exc
             st["fine"], st["coarse"], st["t_last"] = s.T, sc.T, t
             st["k"] += 1
+            rec["h"].append(dt)
             rec["balance"].append(s.energy_balance_error)
             if s.cg_iterations is not None:
                 rec["cg"].append(s.cg_iterations)
             rec["grid"].append(float(np.max(np.abs(fv3d.coarsen3(s.T) - sc.T))))
-            if st["k"] % 2 == 0 or last:
+            if step in pair_ends or last:  # comparison run (field steps merged in pairs), compared at common times
+                rec["h_half"].append(t - st["t_half"])
                 sh = fv3d.step_block(pp, st["half"], C_f, t - st["t_half"], st["cache_h"])
                 st["half"], st["t_half"] = sh.T, t
-                if st["k"] % 2 == 0:
-                    rec["dt"].append(float(np.max(np.abs(sh.T - s.T))))
+                rec["dt"].append(float(np.max(np.abs(sh.T - s.T))))
+                rec["dt_t"].append(t)
             rec["solve_s"] += time.perf_counter() - t0
         F = st["fine"]
         rec["coupling"].append({f["ref"]: f["coupling"] for f in fps})  # can change sign over a run
@@ -202,6 +216,7 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
     idev = int(np.argmax(np.abs(dev)))
     grid_err = max(rec["grid"]) / 3 if rec["grid"] else 0.0
     dt_err = max(rec["dt"]) if rec["dt"] else None
+    dt_at = float(rec["dt_t"][int(np.argmax(rec["dt"]))]) if rec["dt"] else None
 
     cuts = {"top": lambda F: F[-1], "mid": lambda F: F[nz // 2], "bottom": lambda F: F[0],
             "xz": lambda F: F[:, j_, :], "yz": lambda F: F[:, :, i_]}
@@ -219,8 +234,8 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         sl("xz", f"Section x–z through the peak hot spot (y = {hot[1] * 1e3:.1f} mm)", "xz", (lo[0], lo[2]), (L[0], L[2]), xs, zs, None),
         sl("yz", f"Section y–z through the peak hot spot (x = {hot[0] * 1e3:.1f} mm)", "yz", (lo[1], lo[2]), (L[1], L[2]), ys, zs, None),
     ]
-    nfr = min(MAX_FRAMES_3D, len(times))
-    pick = sorted(set(np.linspace(0, len(times) - 1, nfr).round().astype(int).tolist()) | {ip})
+    nfr = min(MAX_FRAMES_3D, len(times))  # evenly spaced in time (the field steps are not), plus the peak
+    pick = sorted({int(np.argmin(np.abs(times - tt))) for tt in np.linspace(0, times[-1], nfr)} | {0, len(times) - 1, ip})
     if len(pick) > MAX_FRAMES_3D:  # the peak was added: drop the frame nearest to it
         near = min((i for i in pick if i not in (ip, 0, len(times) - 1)), key=lambda i: abs(i - ip))
         pick.remove(near)
@@ -228,12 +243,15 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
                "slices": {k: _r(fn(rec["fields"][i].astype(float))) for k, fn in cuts.items()}} for i in pick]
 
     warnings, notes = [], []
+    if requested_steps > MAX_FIELD_STEPS_3D:
+        notes.append(f"Requested {requested_steps} field time steps; 3D block transients are capped at "
+                     f"{MAX_FIELD_STEPS_3D} (one 3D solve per step), so {MAX_FIELD_STEPS_3D} were used.")
     if grid_err > 0.5:
         warnings.append(f"Estimated discretisation error {grid_err:.2f} K: use a larger cell budget.")
     if dt_err is not None and dt_err > 0.5:
         warnings.append(f"Estimated time-step error {dt_err:.2f} K: "
-                        + (f"the field steps every {m} lumped steps ({m * tc.time_step_s:g} s, at most "
-                           f"{MAX_FIELD_STEPS_3D} steps in 3D); shorten the run or the transient time step."
+                        + (f"the field steps up to every {m} lumped steps ({m * tc.time_step_s:g} s, a base of at "
+                           f"most {MAX_FIELD_STEPS_3D} steps in 3D); shorten the run or the transient time step."
                            if m > 1 else "reduce the transient time step."))
     if max(rec["balance"], default=0.0) > 1e-6:
         warnings.append(f"The per-step energy balance closes to {max(rec['balance']):.1e} only.")
@@ -321,9 +339,23 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
                                f"wall ({gap * 1e3:.1f} mm away).")
     for ref, (f, how) in S.sink_face.items():
         assumptions.append(f"{labels.get(ref, ref)} acts on the {f} face of the part ({how}).")
-    if m > 1:
+    h_all = np.array(rec["h"]) if rec["h"] else np.array([tc.time_step_s])
+    if adaptive_used:
+        ev = ", ".join(f"{te:g}" for te in events)
+        assumptions.append(
+            f"Adaptive field steps of up to {m} lumped steps ({m * tc.time_step_s:g} s; a base of {max_field_steps} "
+            f"field steps), with the boundary data at the end of each field step. After start-up and each schedule "
+            f"event (t = {ev} s) the field step restarts at one lumped step and grows as {ramp:g} × the time since "
+            f"the event (backward Euler's local error after a step change then stays small whatever the time "
+            f"constants) back to {m * tc.time_step_s:g} s ({len(rec['h'])} field steps of "
+            f"{h_all.min():g}–{h_all.max():g} s).")
+    elif m > 1:
         assumptions.append(f"The field steps every {m} lumped steps ({m * tc.time_step_s:g} s; at most "
-                           f"{max_field_steps} field steps), with the boundary data at the end of each field step.")
+                           f"{max_field_steps} field steps), with the boundary data at the end of each field step"
+                           + (" (adaptive steps around schedule events did not fit the step budget)." if adaptive else "."))
+    assumptions.append("Time-step error: the same field stepped with consecutive field steps merged in pairs (the "
+                       "pairing restarts at each schedule event), compared at their common times; backward Euler is "
+                       "first order, so the largest difference estimates the error of the finer run.")
     thin = int(np.argmin(L))
     across = {0: Fp[:, :, -1] - Fp[:, :, 0], 1: Fp[:, -1, :] - Fp[:, 0, :], 2: Fp[-1] - Fp[0]}[thin]
     cg = rec["cg"]
@@ -346,7 +378,10 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         "slices": slices, "heat_input": S.heat_input if powered else None,
         "layers": S.layers, "heat_area_fraction": heat_area_fraction, "heated_layer": die,
         "time": {"duration_s": tc.duration_s, "lumped_step_s": tc.time_step_s, "field_step_s": m * tc.time_step_s,
-                 "field_steps": len(times) - 1, "lumped_steps": res.steps, "max_field_steps": max_field_steps},
+                 "field_steps": len(times) - 1, "lumped_steps": res.steps, "max_field_steps": max_field_steps,
+                 "requested_field_steps": requested_steps,
+                 "field_step_min_s": float(h_all.min()), "field_step_max_s": float(h_all.max()),
+                 "adaptive": adaptive_used, "events_s": events if adaptive_used else []},
         "times_s": [float(v) for v in times],
         "series": {"max_k": _r(rec["max"], 4), "mean_k": _r(rec["mean"], 4), "min_k": _r(rec["min"], 4),
                    "lumped_k": _r(rec["lumped"], 4), "power_w": rec["power"],
@@ -369,7 +404,9 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         "footprints": out_fp,
         "grid_convergence": {"coarse_cells": [nx // 2, ny // 2, nz // 2], "max_difference_k": grid_err * 3,
                              "estimated_error_k": grid_err},
-        "time_convergence": {"compared_step_s": 2 * m * tc.time_step_s, "estimated_error_k": dt_err},
+        "time_convergence": {"compared_step_s": float(max(rec["h_half"])) if rec["h_half"] else 2 * m * tc.time_step_s,
+                             "compared_step_min_s": float(min(rec["h_half"])) if rec["h_half"] else None,
+                             "estimated_error_k": dt_err, "at_time_s": dt_at},
         "solver": {"mean_cg_iterations": float(np.mean(cg)) if cg else None, "max_cg_iterations": int(max(cg)) if cg else None,
                    "solve_s": rec["solve_s"],
                    "factorizations": st["cache_f"].get("factorizations", 0) + st["cache_h"].get("factorizations", 0)},

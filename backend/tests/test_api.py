@@ -370,7 +370,11 @@ def test_transient_block_field_through_the_api(client):
     assert res.status_code == 201, res.text
     r = res.json()["result"]
     assert r["model"] == "block" and r["analysis"] == "transient" and r["summary"]["model"] == "block"
-    assert r["time"]["max_field_steps"] == 200  # 3D cap
+    assert r["time"]["max_field_steps"] == 200 and r["time"]["requested_field_steps"] == 600  # 3D cap ...
+    assert any("Requested 600 field time steps" in n for n in r["notes"])  # ... stated in the result
+    quiet = client.post(f"/api/projects/{pid}/spatial", json={k: v for k, v in body.items() if k != "field_steps"})
+    assert quiet.status_code == 201 and quiet.json()["result"]["time"]["requested_field_steps"] == 200
+    assert not any("capped" in n for n in quiet.json()["result"]["notes"])  # 2D default 300 not taken as a request
     assert set(r["frames"][0]["slices"]) == {"top", "mid", "bottom", "xz", "yz"}
     assert r["heated_layer"]["lumped_junction_k"] is not None and "junction_k" in r["series"]
     bad = [{**body, "heat_input": None}, {**body, "max_cells": 150_000}, {**body, "coupling": "two_way"},

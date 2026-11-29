@@ -305,8 +305,10 @@ export interface SpatialResult {
    * TransientFootprint (read them through transientFootprints) */
   analysis?: 'steady' | 'transient'
   time?: { duration_s: number; lumped_step_s: number; field_step_s: number; field_steps: number; lumped_steps: number
-    /** adaptive steps around schedule events (absent on older results and 3D blocks) */
-    field_step_min_s?: number; field_step_max_s?: number; adaptive?: boolean; events_s?: number[]; max_field_steps?: number }
+    /** adaptive steps around schedule events (absent on older results) */
+    field_step_min_s?: number; field_step_max_s?: number; adaptive?: boolean; events_s?: number[]; max_field_steps?: number
+    /** 3D block: the field_steps asked for (above max_field_steps it was capped; the result's notes say so) */
+    requested_field_steps?: number }
   times_s?: number[]
   series?: { max_k: number[]; mean_k: number[]; min_k: number[]; lumped_k: number[]; power_w: number[]
     /** transient block with a heated layer: its maximum; lumped junction node (when R_jc is given) */

@@ -28,9 +28,9 @@ const GRIDS_T = [
 ] as const
 type GridTKey = (typeof GRIDS_T)[number]['value']
 const STEPS_T = [
-  { value: '150', label: '150', title: 'At most 150 field time steps' },
-  { value: '300', label: '300', title: 'At most 300 field time steps' },
-  { value: '600', label: '600', title: 'At most 600 field time steps (slower)' },
+  { value: '150', label: '150', title: 'Base of 150 field time steps (up to twice as many with the finer steps after schedule changes)' },
+  { value: '300', label: '300', title: 'Base of 300 field time steps (up to twice as many with the finer steps after schedule changes)' },
+  { value: '600', label: '600', title: 'Base of 600 field time steps, slower (up to twice as many with the finer steps after schedule changes)' },
 ] as const
 type StepsKey = (typeof STEPS_T)[number]['value']
 /** Transient 3D block: one 3D solve per field step, so a smaller budget and at most 200 steps */
@@ -40,9 +40,9 @@ const GRIDS_3D_T = [
 ] as const
 type Grid3TKey = (typeof GRIDS_3D_T)[number]['value']
 const STEPS_3D = [
-  { value: '50', label: '50', title: 'At most 50 field time steps' },
-  { value: '100', label: '100', title: 'At most 100 field time steps' },
-  { value: '200', label: '200', title: 'At most 200 field time steps (the 3D limit)' },
+  { value: '50', label: '50', title: 'Base of 50 field time steps (up to twice as many with the finer steps after schedule changes)' },
+  { value: '100', label: '100', title: 'Base of 100 field time steps (up to twice as many with the finer steps after schedule changes)' },
+  { value: '200', label: '200', title: 'Base of 200 field time steps, the 3D limit (up to twice as many with the finer steps after schedule changes)' },
 ] as const
 type Steps3Key = (typeof STEPS_3D)[number]['value']
 type Analysis = 'steady' | 'transient'
@@ -435,7 +435,7 @@ export function TimeBadge({ f }: { f: SpatialResult }) {
 }
 
 /** Field time steps: "N × h s", or "N, h_min–h_max s (adaptive)" when they vary around schedule events. */
-function stepsText(t: NonNullable<SpatialResult['time']>): string {
+export function stepsText(t: NonNullable<SpatialResult['time']>): string {
   const d = (v: number) => fmt(v, v < 1 ? 2 : 0)
   const lumped = t.field_step_s > t.lumped_step_s ? ` (lumped ${d(t.lumped_step_s)} s)` : ''
   const lo = t.field_step_min_s ?? t.field_step_s, hi = t.field_step_max_s ?? t.field_step_s

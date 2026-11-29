@@ -25,6 +25,7 @@ residual of 1e-12, falling back to the direct solver if CG does not converge.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -259,37 +260,56 @@ class BlockStep:
 
 FACTOR_MAX = 30_000  # transient steps: largest grid whose sparse factor is kept as a CG preconditioner
 REFACTOR_ITERATIONS = 12  # refactor when CG preconditioned by the kept factor needs more iterations than this
+FACTOR_POOL = 4  # kept factors per stepping sequence (variable steps: one per step size range, see _factored_cg)
 
 
-def _factored_cg(M: sp.csr_matrix, b: np.ndarray, cache: dict, count: list) -> np.ndarray:
+def _factored_cg(M: sp.csr_matrix, b: np.ndarray, cache: dict, count: list, h: float | None = None,
+                 x0: np.ndarray | None = None) -> np.ndarray:
     """CG on M x = b preconditioned by an exact sparse factor of an earlier step's matrix (kept in `cache`).
-    Over a transient the matrix changes only through the boundary data and k(T), so the old factor is a nearly
-    exact SPD preconditioner and CG needs a few iterations; when it needs more than REFACTOR_ITERATIONS, the
-    current matrix is factored again (symmetric ordering, no pivoting: the matrix is SPD)."""
+    Over a transient at a fixed step the matrix changes only through the boundary data and k(T), so the old factor
+    is a nearly exact SPD preconditioner and CG needs a few iterations; when it needs more than
+    REFACTOR_ITERATIONS, the current matrix is factored again (symmetric ordering, no pivoting: the matrix is SPD).
+    With variable steps (adaptive schedules) the C/h diagonal changes as well, so up to FACTOR_POOL factors are
+    kept, each with the step `h` it was made at, and the one nearest in log h is tried; a failed attempt replaces
+    it, and a new step more than a factor 2 from every kept one adds a factor (the least recently used is dropped).
+    Steps that recur (the ramp after every schedule event, the comparison run's doubled steps) then reuse them.
+    `x0`: initial guess (zero if None); the stopping test is relative to |b| either way."""
+    x_init = np.zeros_like(b) if x0 is None else x0
     def run(lu, maxiter):
         k = [0]
 
         def cb(_x):
             k[0] += 1
-        P = spla.LinearOperator(M.shape, lu.solve)
-        x, info = spla.cg(M, b, x0=np.zeros_like(b), rtol=1e-12, atol=0.0, maxiter=maxiter, M=P, callback=cb)
+        P = spla.LinearOperator(M.shape, lu.solve, dtype=M.dtype)  # dtype given: no probing solve
+        x, info = spla.cg(M, b, x0=x_init, rtol=1e-12, atol=0.0, maxiter=maxiter, M=P, callback=cb)
         count[0] += k[0]
         return x, info, k[0]
 
-    lu = cache.get("lu")
-    if lu is not None:
-        x, info, k = run(lu, REFACTOR_ITERATIONS)
+    pool: list = cache.setdefault("pool", [])  # [h, lu], most recently used last
+    near = None
+    if pool:
+        near = min(pool, key=lambda e: 0.0 if h is None or e[0] is None else abs(math.log(h / e[0])))
+        pool.remove(near)
+        pool.append(near)
+        x, info, _ = run(near[1], REFACTOR_ITERATIONS)
         if info == 0:
             return x
+        if h is not None and near[0] is not None and abs(math.log(h / near[0])) > math.log(2.0):
+            near = None  # too far in step size: keep it for its own range, add a new factor
     lu = spla.splu(M.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
-    cache["lu"] = lu
+    if near is not None:
+        near[0], near[1] = h, lu
+    else:
+        pool.append([h, lu])
+        if len(pool) > FACTOR_POOL:
+            pool.pop(0)
     cache["factorizations"] = cache.get("factorizations", 0) + 1
     x, info, _ = run(lu, 50)
     return x if info == 0 else spla.spsolve(M.tocsc(), b)
 
 
 def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray, h: float,
-               cache: dict | None = None) -> BlockStep:
+               cache: dict | None = None, direct_max: int = DIRECT_MAX) -> BlockStep:
     """One backward-Euler step of transient conduction in the block,
 
         rho c_p dT/dt = div(k grad T) + q''',
@@ -304,7 +324,10 @@ def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     Jacobi-preconditioned CG on the increment T - T_old, starting from zero, i.e. warm-started from T_old (C/h
     makes the system better conditioned than the steady one), direct solve as the fallback. With a `cache` dict
     (one per stepping sequence) and up to FACTOR_MAX unknowns, CG is instead preconditioned by a kept sparse
-    factor of an earlier step's matrix (see _factored_cg). The discrete energy balance source + flux in - load out = stored is
+    factor of an earlier step's matrix (see _factored_cg), starting from the previous step's increment scaled to
+    this step where that lowers the initial residual; `direct_max` lowers the direct-solve limit for such a
+    sequence (0: kept-factor CG on any grid, e.g. the coarse grid of the error estimate, where it beats a fresh
+    direct solve per step). The discrete energy balance source + flux in - load out = stored is
     reported for every step. Without any exchange to a fixed temperature the system stays non-singular."""
     errs = [e for e in validate_block(pp) if not e.startswith("no path")]
     if errs:
@@ -323,8 +346,17 @@ def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     it = [0]
     r0 = rhs - M @ T_old.ravel()
     n = M.shape[0]
-    if cache is not None and DIRECT_MAX < n <= FACTOR_MAX:
-        d = _factored_cg(M, r0, cache, it)
+    if cache is not None and min(direct_max, DIRECT_MAX) < n <= FACTOR_MAX:
+        # initial guess: the previous step's increment scaled to this step (T extrapolated linearly in time), kept
+        # only if its residual is below |r0| (after a sudden change it is not, and CG starts from zero)
+        x0 = None
+        d_prev, h_prev = cache.get("d_prev"), cache.get("h_prev")
+        if d_prev is not None and d_prev.shape == r0.shape:
+            g = d_prev * (h / h_prev)
+            if np.linalg.norm(r0 - M @ g) < np.linalg.norm(r0):
+                x0 = g
+        d = _factored_cg(M, r0, cache, it, h, x0)
+        cache["d_prev"], cache["h_prev"] = d, h
     else:
         d = _linear_solve(M, r0, np.zeros_like(r0), it)
     T = T_old + d.reshape(T_old.shape)
