@@ -6,11 +6,12 @@ import math
 import numpy as np
 import pytest
 
-from thermolab.demo import advanced_cooling_project
+from thermolab.demo import advanced_cooling_project, demo_project
 from thermolab.engine import fv2d
 from thermolab.engine.runner import run_steady, run_transient
 from thermolab.engine.spatial import SpatialError, spatial_analysis
-from thermolab.engine.spatial_transient import transient_spatial_analysis
+from thermolab.engine.spatial_transient import (FRAME_STEP_K, decode_frame, field_pair_ends,
+                                                 field_step_ends, transient_spatial_analysis)
 from thermolab.model import Cutout
 
 
@@ -100,7 +101,7 @@ def test_long_run_approaches_the_steady_field():
     p.transient.duration_s, p.transient.time_step_s = 40_000.0, 100.0
     r = transient_spatial_analysis(p, "component:pcb", 40)
     s = spatial_analysis(p, run_steady(p), "component:pcb", 40)
-    Tt = np.array(r["frames"][-1]["temperature_k"], float)
+    Tt = decode_frame(r["frames"][-1], r["cells"][1], r["cells"][0])
     Ts = np.array(s["temperature_k"], float)
     assert np.max(np.abs(Tt - Ts)) < 0.05
     assert r["stats"]["energy_balance_error"] < 1e-8
@@ -127,8 +128,57 @@ def test_cutouts_and_restrictions(short_project):
                    Cutout(shape="rect", center_x_m=0.18, center_y_m=0.13, width_m=0.04, height_m=0.03)]
     r = transient_spatial_analysis(p, "component:pcb", 40)
     assert r["removed_cells"] > 0 and r["stats"]["energy_balance_error"] < 1e-8
-    assert any(v is None for row in r["frames"][-1]["temperature_k"] for v in row)
+    F = decode_frame(r["frames"][-1], r["cells"][1], r["cells"][0])
+    assert np.isnan(F).sum() == r["removed_cells"]
     with pytest.raises(SpatialError):
         transient_spatial_analysis(p, "component:q1")  # block-only part
     with pytest.raises(SpatialError):
         transient_spatial_analysis(p, "heatsink:hs_cpu")
+
+
+def test_field_step_schedule():
+    starts = [0, 2699]
+    ends = field_step_ends(5400, 18, starts)
+    steps = np.diff([0] + ends)
+    assert ends[-1] == 5400 and np.all(steps >= 1) and steps.max() == 18
+    assert 2699 in ends and steps[0] == 1  # a field step ends just before the event, then restarts at 1
+    k = ends.index(2699)
+    assert steps[k + 1] == 1 and steps[k + 1] == steps[k + 2]
+    assert len(ends) <= 2 * 300
+    assert field_step_ends(5400, 18, starts, None) == list(range(18, 5401, 18))  # uniform
+    pairs = field_pair_ends(ends, starts)
+    assert set(pairs) <= set(ends) and 2699 in pairs and pairs[-1] == 5400
+
+
+def test_adaptive_steps_cut_the_time_step_error_after_a_power_step():
+    """Demo: 90 min, CPU 12 -> 4 W at 45 min, 1 s lumped steps (m = 18). Uniform 18 s field steps miss the
+    start-up and the power step; adaptive steps restart at 1 s after each and ramp back."""
+    p = demo_project()
+    u = transient_spatial_analysis(p, "component:cpu", 30, adaptive=False)
+    a = transient_spatial_analysis(p, "component:cpu", 30)
+    eu, ea = u["time_convergence"]["estimated_error_k"], a["time_convergence"]["estimated_error_k"]
+    assert u["time"]["adaptive"] is False and a["time"]["adaptive"] is True
+    assert a["time"]["events_s"] == [0.0, 2700.0]
+    assert a["time"]["field_step_min_s"] == 1.0 and a["time"]["field_step_max_s"] == 18.0
+    assert u["time"]["field_steps"] == 300 < a["time"]["field_steps"] <= 600
+    assert eu > 1.0 and eu / ea >= 4.0  # observed ~6x (2.19 K -> 0.36 K at 40 cells)
+    assert a["stats"]["energy_balance_error"] < 1e-8
+    assert a["stats"]["max_k"] == pytest.approx(u["stats"]["max_k"], abs=0.05)
+    ft = [f["time_s"] for f in a["frames"]]
+    assert ft[0] == 0 and ft[-1] == pytest.approx(5400.0) and len(ft) <= 42
+
+
+def test_frames_decode_within_the_quantisation_step(short_project):
+    p = short_project.model_copy(deep=True)
+    pcb = next(c for c in p.components if c.id == "pcb")
+    pcb.cutouts = [Cutout(shape="rect", center_x_m=0.18, center_y_m=0.13, width_m=0.04, height_m=0.03)]
+    r = transient_spatial_analysis(p, "component:pcb", 30)
+    assert r["frames_encoding"] == "u16-base64"
+    nx, ny = r["cells"]
+    peak = next(f for f in r["frames"] if f["time_s"] == r["stats"]["peak_time_s"])
+    step = peak["scale_k"]
+    assert 0 < step <= FRAME_STEP_K
+    F = decode_frame(peak, ny, nx)
+    ref = np.array([[np.nan if v is None else v for v in row] for row in r["temperature_k"]], float)
+    assert np.array_equal(np.isnan(F), np.isnan(ref)) and np.isnan(F).sum() == r["removed_cells"] > 0
+    assert np.nanmax(np.abs(F - ref)) <= step / 2 + 1e-4  # peak field is rounded to 1e-4 K

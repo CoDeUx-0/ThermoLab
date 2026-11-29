@@ -154,14 +154,23 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 - Heat capacity is ρ c_p t per unit area, scaled so the plate total equals the lumped node capacitance. The initial field is uniform at the lumped initial temperature.
 - Each footprint's coupling (imposed heat flow vs held temperature) is decided per step, since the direction of heat flow can change during a run.
 
-**Long runs.** The field steps every m lumped steps, with m chosen so there are at most 150 / 300 / 600 field steps (user choice), and the boundary data taken at the end of each field step. With m = 1 and k → ∞ the field reproduces the lumped history exactly.
+**Long runs.** The base field step is m lumped steps, with m chosen so a uniform run would take at most 150 / 300 / 600 field steps (user choice), and the boundary data taken at the end of each field step. With m = 1 and k → ∞ the field reproduces the lumped history exactly.
+
+**Adaptive steps around schedule events.** A coarse step that straddles a power or fan change smears it (demo: 2.19 K time-step error at m = 18). Events are t = 0 and every schedule time inside the run.
+
+- A field step always ends just before the first lumped step that sees the event.
+- After it the step is h = clamp(r·s, Δt, m Δt), with s the time since the event and r = 0.1, taken in equal pairs. It restarts at one lumped step and grows by about 1 + r per step back to m Δt.
+- Why proportional to s: the backward-Euler local error is ≈ h² T″/2, and a mode of time constant τ excited by a step ΔT gives T″ ≈ ΔT/τ² e^(−s/τ). With h = r s the local error is ≤ 0.54 r² ΔT for every τ, so one ramp covers the whole spectrum of plate and network time constants.
+- The total is capped at 2 × the field-step budget: r is doubled until it fits, else the run falls back to uniform steps (stated in the assumptions). The result reports the step count and the smallest and largest field step.
 
 **Error estimates, both reported.**
 
 - Grid: the same run on half the cells in each direction, at every step (Richardson, second order: difference / 3).
-- Time step: the same grid stepped at 2 m lumped steps. Backward Euler is first order, so the difference estimates the error of the finer run.
+- Time step: the same grid with consecutive field steps merged in pairs, the pairing restarting at each event. Because the fine steps come in equal pairs, each comparison step is exactly twice the steps it replaces. The two runs are compared at their common times (the ends of the merged steps). Backward Euler is first order, so the largest difference estimates the error of the finer run.
 
-**Outputs.** Up to 41 stored frames (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
+**Frame encoding.** Stored frames use `frames_encoding: "u16-base64"`: per frame `time_s`, `lo_k`, `scale_k` and `q`, the base64 of little-endian uint16 codes (row-major ny × nx, 65535 = removed cell), with value = lo_k + q·scale_k. One step is used for the whole run, its range / 65534 (at most 0.01 K), so a decoded value is within scale_k / 2. The peak-time field and all series stay plain JSON. On the demo board at 100 cells, the frames shrink from 2.98 MB to 0.81 MB and the whole result from 3.08 MB to 0.92 MB.
+
+**Outputs.** Up to 41 stored frames, evenly spaced in time (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
 
 **Not covered.** Heat-sink bases, 3D blocks and two-way coupling remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
 
@@ -206,6 +215,8 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 | Transient field with k → ∞, same step | Lumped transient history | Within 1e-4 K over a 16 K rise; lumped history identical to the stored run |
 | Transient run to steady state | Steady sub-model field | Within 5e-5 K |
 | Demo transient field | Energy balance per step | < 1e-8 (observed 5e-12) |
+| Adaptive field steps, demo (90 min, 12 → 4 W CPU step at 45 min, m = 18) | Estimated time-step error, uniform vs adaptive steps | CPU 2.19 → 0.36 K (6.0×), board 1.89 → 0.42 K (4.5×); 300 → 374 field steps; energy balance < 1e-8 (test: ≥ 4×) |
+| Encoded frames (u16-base64) | Plain peak-time field | Within the stated step / 2 (≤ 0.005 K), removed cells preserved |
 
 ## 4. Integration study: FEA and CFD engines
 

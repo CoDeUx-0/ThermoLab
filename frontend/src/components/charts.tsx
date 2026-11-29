@@ -127,7 +127,13 @@ export function LegendItem({ swatch, label }: { swatch: ReactNode; label: string
 // ---------------------------------------------------------------------------------------
 // Line chart (shared x)
 // ---------------------------------------------------------------------------------------
-export interface LineSeries { label: string; values: number[]; color?: string; dashed?: boolean }
+export interface LineSeries {
+  label: string; values: number[]; color?: string; dashed?: boolean
+  /** draw on top of series with a lower `z` (default 0); legend and tooltip keep the given order */
+  z?: number
+  /** outline the line in the panel colour so it stays legible where it overlaps another series */
+  halo?: boolean
+}
 
 export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, height = 240, xFormat = (v) => fmt(v, 0), yFormat = (v) => fmt(v, 1), hLines = [], cursorX, onPick }: {
   x: number[]; series: LineSeries[]; xLabel: string; yLabel: string; xUnit: string; yUnit: string; logY?: boolean; height?: number
@@ -185,9 +191,15 @@ export function LineChart({ x, series, xLabel, yLabel, xUnit, yUnit, logY, heigh
             <text x={W - R - 2} y={sy(h.y) - 4} textAnchor="end" fontSize={10} fill={h.color}>{h.label}</text>
           </g>
         ))}
-        {series.map((s, i) => {
+        {series.map((s, i) => ({ s, i })).sort((a, b) => (a.s.z ?? 0) - (b.s.z ?? 0)).map(({ s, i }) => {
           const pts = s.values.map((v, k) => (Number.isFinite(v) && (!logY || v > 0) ? `${sx(x[k]).toFixed(1)},${sy(v).toFixed(1)}` : null)).filter(Boolean).join(' ')
-          return <polyline key={s.label} fill="none" style={{ stroke: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length] }} strokeWidth={1.6} strokeDasharray={s.dashed ? '4 3' : undefined} points={pts} />
+          const dash = s.dashed ? '4 3' : undefined
+          return (
+            <g key={s.label}>
+              {s.halo && <polyline fill="none" style={{ stroke: 'var(--color-panel)' }} strokeWidth={4} strokeLinecap="butt" strokeDasharray={dash} points={pts} />}
+              <polyline fill="none" style={{ stroke: s.color ?? SERIES_COLORS[i % SERIES_COLORS.length] }} strokeWidth={1.6} strokeDasharray={dash} points={pts} />
+            </g>
+          )
         })}
         {cursorX !== undefined && (
           <line x1={sx(cursorX)} x2={sx(cursorX)} y1={T} y2={height - B} strokeWidth={1.25} pointerEvents="none" style={{ stroke: 'var(--color-accent)' }} />
