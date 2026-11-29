@@ -83,12 +83,12 @@ def test_isothermal_limit_with_cutouts(solved):
     assert r["stats"]["mean_k"] == pytest.approx(r["stats"]["lumped_temperature_k"], abs=0.02)
 
 
-def test_cutouts_restrict_the_part_to_the_plate_model(solved):
-    p, st = solved
+def test_cutouts_keep_both_models_for_a_thin_part(solved):
+    p, st = solved  # the block model with cut-outs is validated in test_fv3d_cutouts.py
     tg = next(t for t in spatial_targets(p) if t["ref"] == "component:pcb")
-    assert tg["models"] == ["plate"] and tg["cutouts"] == 6
-    with pytest.raises(SpatialError, match="does not apply"):
-        spatial_analysis(p, st, "component:pcb", 40, model="block")
+    assert tg["models"] == ["plate", "block"] and tg["model"] == "plate" and tg["cutouts"] == 6
+    r = spatial_analysis(p, st, "component:pcb", 40, model="block")
+    assert r["model"] == "block" and r["removed_cells"] > 0
 
 
 def test_invalid_cutouts_fail_validation():

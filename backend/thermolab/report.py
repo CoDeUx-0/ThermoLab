@@ -418,7 +418,8 @@ def _spatial_section(run: dict) -> str:
         ["Hot spot (mm)", hot_txt],
     ]
     if s.get("removed_cells"):
-        rows.append(["Cut-out cells removed", f"{s['removed_cells']} of {s['cells'][0] * s['cells'][1]}"])
+        rows.append(["Cut-out cell columns removed (through the height)" if block else "Cut-out cells removed",
+                     f"{s['removed_cells']} of {s['cells'][0] * s['cells'][1]}"])
     if block:
         rows.append([f"Through-thickness difference, max across {st['thinnest_axis']} (K)", f"{st['through_thickness_max_k']:.2f}"])
         die = s.get("heated_layer")

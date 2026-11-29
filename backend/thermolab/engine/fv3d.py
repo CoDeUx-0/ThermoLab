@@ -16,6 +16,12 @@ Conductivity may be anisotropic per cell: the conductivity callable returns eith
 (isotropic) or a tuple (kx, ky, kz). This represents layered bodies on a uniform grid, with each
 cell's layer fractions averaged in series across the layers and in parallel along them.
 
+Cut-outs: an optional boolean `active` mask (nz, ny, nx) removes cells (holes, slots, notches extruded
+through the block). Removed cells carry no unknown (NaN in the solution); conduction stops at them. Faces
+between an active and a removed cell are hole walls: adiabatic, or convection `hole_h_w_m2k` to
+`hole_temperature_k` over the wall area, in series with the half-cell conduction (as fv2d). Face loads,
+fluxes and sources act on active cells only. A mask that leaves no cell or splits the block is rejected.
+
 Transient: step_block takes one backward-Euler step with a per-cell heat capacity (same operator).
 
 Linear solve: sparse direct (SuperLU) for small grids; above DIRECT_MAX unknowns, conjugate
@@ -64,6 +70,9 @@ class BlockProblem:
     fluxes: list[FaceFlux] = field(default_factory=list)
     source_w_m3: np.ndarray | None = None
     k_temperature_dependent: bool = False
+    active: np.ndarray | None = None  # (nz, ny, nx) bool; None = all cells
+    hole_h_w_m2k: float = 0.0
+    hole_temperature_k: float | None = None
 
 
 @dataclass
@@ -79,6 +88,7 @@ class BlockSolution:
     energy_balance_error: float
     iterations: int
     converged: bool
+    hole_heat_w: float = 0.0  # heat leaving through cut-out walls
 
 
 def face_shape(pp: BlockProblem, face: str) -> tuple[int, int]:
@@ -111,9 +121,56 @@ def validate_block(pp: BlockProblem) -> list[str]:
             errs.append(f"flux '{fl.name}': must be finite and match its face grid")
     if pp.source_w_m3 is not None and pp.source_w_m3.shape != (pp.nz, pp.ny, pp.nx):
         errs.append("source field does not match the grid")
-    if not any(np.any(ld.g > 0) for ld in pp.loads):
+    act = _act(pp)
+    if pp.active is not None:
+        if pp.active.shape != (pp.nz, pp.ny, pp.nx) or not act.any():
+            errs.append("the active-cell mask must match the grid and contain at least one cell")
+            return errs
+        if _components(act) > 1:
+            errs.append("the block falls apart into separate pieces; each piece needs its own model")
+    if pp.hole_h_w_m2k < 0 or (pp.hole_h_w_m2k > 0 and pp.hole_temperature_k is None):
+        errs.append("hole walls: convection needs h >= 0 and a fluid temperature")
+    walls = pp.active is not None and pp.hole_h_w_m2k > 0 and _has_walls(act)
+    if not walls and not any(np.any((ld.g > 0) & _face_act(pp, act, ld.face)) for ld in pp.loads
+                             if ld.face in FACES and ld.g.shape == face_shape(pp, ld.face)):
         errs.append("no path to a fixed temperature: the block temperature is undetermined (singular system)")
     return errs
+
+
+def _act(pp: BlockProblem) -> np.ndarray:
+    return np.ones((pp.nz, pp.ny, pp.nx), bool) if pp.active is None else np.asarray(pp.active, bool)
+
+
+def _face_act(pp: BlockProblem, act: np.ndarray, face: str) -> np.ndarray:
+    return act[_face_geom(pp, face)[0]]
+
+
+def _components(act: np.ndarray) -> int:
+    from scipy.ndimage import label
+    return int(label(act)[1])  # face neighbours only (6-connectivity), as the stencil
+
+
+def _has_walls(act: np.ndarray) -> bool:
+    return any(bool((np.diff(act.astype(np.int8), axis=a) != 0).any()) for a in range(3))
+
+
+def _hole_walls(pp: BlockProblem, act: np.ndarray, k) -> np.ndarray:
+    """Conductance (W/K) per active cell to the hole-wall fluid: each face to a removed neighbour inside the grid
+    carries half-cell conduction in series with h over the face area (the outer boundary is the face loads')."""
+    kx, ky, kz = _kxyz(k)
+    dx, dy, dz = pp.lx / pp.nx, pp.ly / pp.ny, pp.lz / pp.nz
+    h = pp.hole_h_w_m2k
+    out = np.zeros(act.shape)
+    for axis, d, area, ka in ((2, dx, dy * dz, kx), (1, dy, dx * dz, ky), (0, dz, dx * dy, kz)):
+        ka = np.broadcast_to(ka, act.shape)
+        g = 1.0 / (d / (2 * ka * area) + 1.0 / (h * area))
+        a = [slice(None)] * 3
+        b = [slice(None)] * 3
+        a[axis], b[axis] = slice(None, -1), slice(1, None)
+        a, b = tuple(a), tuple(b)
+        out[a] += np.where(act[a] & ~act[b], g[a], 0.0)  # removed neighbour on the high side
+        out[b] += np.where(act[b] & ~act[a], g[b], 0.0)  # removed neighbour on the low side
+    return out
 
 
 def _kxyz(k):
@@ -141,6 +198,8 @@ def _assemble(pp: BlockProblem, k):
     nx, ny, nz = pp.nx, pp.ny, pp.nz
     dx, dy, dz = pp.lx / nx, pp.ly / ny, pp.lz / nz
     n = nx * ny * nz
+    act = _act(pp)
+    masked = pp.active is not None
     idx = np.arange(n).reshape(nz, ny, nx)
     diag = np.zeros((nz, ny, nx))
     rhs = np.zeros((nz, ny, nx))
@@ -151,6 +210,8 @@ def _assemble(pp: BlockProblem, k):
         a[axis], b[axis] = slice(None, -1), slice(1, None)
         a, b = tuple(a), tuple(b)
         g = area / (d / (2 * ka[a]) + d / (2 * ka[b]))
+        if masked:
+            g = g * (act[a] & act[b])  # no conduction into removed cells
         rows += [idx[a].ravel(), idx[b].ravel()]
         cols += [idx[b].ravel(), idx[a].ravel()]
         vals += [-g.ravel(), -g.ravel()]
@@ -158,7 +219,7 @@ def _assemble(pp: BlockProblem, k):
         diag[b] += g
     vol = dx * dy * dz
     if pp.source_w_m3 is not None:
-        rhs += pp.source_w_m3 * vol
+        rhs += pp.source_w_m3 * vol * act
     # Boundary faces: one face node per face cell, eliminated analytically. Heat imposed on a face enters at
     # the face (not the cell centre), and all exchanges on a face cell share its half-cell conduction:
     #   T_f = (G_h T_c + sum g_i A T_i + Q) / (G_h + sum g_i A)
@@ -170,30 +231,40 @@ def _assemble(pp: BlockProblem, k):
         if not lds and not fls:
             continue
         sl, area, half = _face_geom(pp, f)
-        Gh = {"x": kx, "y": ky, "z": kz}[f[0]][sl] * area / half
+        af = act[sl]
+        Gh = np.broadcast_to({"x": kx, "y": ky, "z": kz}[f[0]], act.shape)[sl] * area / half * af
         shape = Gh.shape
-        Q = sum((fl.q * area for fl in fls), np.zeros(shape))
-        gA = [np.where(np.isinf(pp.loads[i].g), 0.0, pp.loads[i].g * area) for i in lds]
+        Q = sum((fl.q * area * af for fl in fls), np.zeros(shape))
+        gA = [np.where(np.isinf(pp.loads[i].g) | ~af, 0.0, pp.loads[i].g * area) for i in lds]
         S = sum(gA, np.zeros(shape))
         ST = sum((g * pp.loads[i].temperature_k for g, i in zip(gA, lds)), np.zeros(shape))
         held = np.zeros(shape, bool)
         T_held = np.zeros(shape)
         held_by = np.full(shape, -1)
         for i in lds:
-            m = np.isinf(pp.loads[i].g) & ~held
+            m = np.isinf(pp.loads[i].g) & ~held & af
             T_held[m] = pp.loads[i].temperature_k
             held_by[m] = i
             held |= m
         D = Gh + S
+        D = np.where(D > 0, D, 1.0)  # removed face cells: no exchange
         diag[sl] += np.where(held, Gh, Gh * S / D)
         rhs[sl] += np.where(held, Gh * T_held, Gh * (ST + Q) / D)
         faces[f] = (sl, Gh, Q, gA, lds, S, ST, held, T_held, held_by)
     load_g = faces
+    hole_g = np.zeros((nz, ny, nx))
+    if masked and pp.hole_h_w_m2k > 0:
+        hole_g = _hole_walls(pp, act, k)
+        diag += hole_g
+        rhs += hole_g * pp.hole_temperature_k
+    if masked:
+        diag[~act] = 1.0  # removed cells: identity rows, solution discarded
+        rhs[~act] = 0.0
     rows.append(idx.ravel())
     cols.append(idx.ravel())
     vals.append(diag.ravel())
     A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
-    return A, rhs.ravel(), load_g
+    return A, rhs.ravel(), load_g, hole_g
 
 
 def solve_block(pp: BlockProblem, tol_k: float = 1e-6, max_iter: int = 50, initial_k: float | None = None) -> BlockSolution:
@@ -202,33 +273,42 @@ def solve_block(pp: BlockProblem, tol_k: float = 1e-6, max_iter: int = 50, initi
         raise ValueError("; ".join(errs))
     T0 = initial_k if initial_k is not None else np.mean([ld.temperature_k for ld in pp.loads])
     T = np.full((pp.nz, pp.ny, pp.nx), float(T0))
+    act = _act(pp)
     converged, it = False, 0
     for it in range(1, max_iter + 1):
-        A, b, load_g = _assemble(pp, pp.conductivity(T))
+        A, b, load_g, hole_g = _assemble(pp, pp.conductivity(T))
         Tn = _linear_solve(A, b, T.ravel()).reshape(T.shape)
+        if pp.active is not None:
+            Tn[~act] = float(np.mean(Tn[act]))  # keep k(T) finite in removed cells
         delta = float(np.max(np.abs(Tn - T)))
         T = Tn
         if not pp.k_temperature_dependent or delta < tol_k:
             converged = True
             break
-    load_heat, face_T, flux_heat, q = _exchange(pp, T, load_g)
+    load_heat, face_T, flux_heat, q, hole = _exchange(pp, T, load_g, hole_g)
     inflow = q + sum(flux_heat)
-    out = sum(load_heat)
-    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat), 1e-12)
+    out = sum(load_heat) + hole
+    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat) + abs(hole), 1e-12)
     dx, dy, dz = pp.lx / pp.nx, pp.ly / pp.ny, pp.lz / pp.nz
+    if pp.active is not None:
+        T = np.where(act, T, np.nan)
     return BlockSolution(T=T, x=(np.arange(pp.nx) + 0.5) * dx, y=(np.arange(pp.ny) + 0.5) * dy,
                          z=(np.arange(pp.nz) + 0.5) * dz, load_heat_w=load_heat, face_temperature_k=face_T, flux_heat_w=flux_heat, source_w=q,
-                         energy_balance_error=abs(inflow - out) / scale, iterations=it, converged=converged)
+                         energy_balance_error=abs(inflow - out) / scale, iterations=it, converged=converged,
+                         hole_heat_w=hole)
 
 
-def _exchange(pp: BlockProblem, T: np.ndarray, load_g: dict):
-    """Heat leaving through each load, face-node temperatures, heat entering through each flux, source (W)."""
+def _exchange(pp: BlockProblem, T: np.ndarray, load_g: dict, hole_g: np.ndarray):
+    """Heat leaving through each load, face-node temperatures, heat entering through each flux, source and heat
+    leaving through cut-out walls (W). `T` must be finite everywhere (removed cells carry no weight)."""
+    act = _act(pp)
     load_heat = [0.0] * len(pp.loads)
     face_T = {}
     for f, (sl, Gh, Q, gA, lds, S, ST, held, T_held, held_by) in load_g.items():
         Tc = T[sl]
-        Tf = np.where(held, T_held, (Gh * Tc + ST + Q) / (Gh + S))
-        face_T[f] = Tf
+        af = act[sl]
+        Tf = np.where(held, T_held, (Gh * Tc + ST + Q) / np.where(af, Gh + S, 1.0))
+        face_T[f] = np.where(af, Tf, np.nan) if pp.active is not None else Tf
         finite_out = np.zeros(Tc.shape)
         for g, i in zip(gA, lds):
             h = g * (Tf - pp.loads[i].temperature_k)
@@ -239,11 +319,12 @@ def _exchange(pp: BlockProblem, T: np.ndarray, load_g: dict):
             load_heat[i] += float((Gh * (Tc - Tf) + Q - finite_out)[m].sum())
     flux_heat = []
     for fl in pp.fluxes:
-        _, area, _ = _face_geom(pp, fl.face)
-        flux_heat.append(float(np.sum(fl.q) * area))
+        sl, area, _ = _face_geom(pp, fl.face)
+        flux_heat.append(float(np.sum(fl.q * act[sl]) * area))
     vol = pp.lx * pp.ly * pp.lz / (pp.nx * pp.ny * pp.nz)
-    q = float(np.sum(pp.source_w_m3) * vol) if pp.source_w_m3 is not None else 0.0
-    return load_heat, face_T, flux_heat, q
+    q = float(np.sum(pp.source_w_m3 * act) * vol) if pp.source_w_m3 is not None else 0.0
+    hole = float(np.sum(hole_g * (T - pp.hole_temperature_k))) if hole_g.any() else 0.0
+    return load_heat, face_T, flux_heat, q, hole
 
 
 @dataclass
@@ -253,8 +334,9 @@ class BlockStep:
     flux_heat_w: list[float]  # heat entering through each flux
     source_w: float
     stored_w: float           # rate of heat storage over the step: sum C (T - T_old) / h
-    energy_balance_error: float  # |source + flux in - load out - stored| / scale
+    energy_balance_error: float  # |source + flux in - load out - hole out - stored| / scale
     cg_iterations: int | None  # None: direct solve
+    hole_heat_w: float = 0.0  # heat leaving through cut-out walls
 
 
 FACTOR_MAX = 30_000  # transient steps: largest grid whose sparse factor is kept as a CG preconditioner
@@ -311,11 +393,18 @@ def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
         raise ValueError("; ".join(errs))
     if not h > 0:
         raise ValueError("time step must be positive")
+    act = _act(pp)
     C = np.asarray(capacitance_j_k, float)
-    if C.shape != (pp.nz, pp.ny, pp.nx) or not np.all(np.isfinite(C)) or not np.all(C > 0):
+    if C.shape != (pp.nz, pp.ny, pp.nx) or not np.all(np.isfinite(C[act])) or not np.all(C[act] > 0):
         raise ValueError("heat capacity must be positive and finite in every cell")
     T_old = np.asarray(T_old, float)
-    A, b, load_g = _assemble(pp, pp.conductivity(T_old))
+    if pp.active is not None:  # removed cells: no capacity, no unknown; k(T) evaluated at a finite value
+        C = np.where(act, C, 0.0)
+        T_k = np.where(act, T_old, float(np.mean(T_old[act])))
+        T_old = np.where(act, T_old, 0.0)
+    else:
+        T_k = T_old
+    A, b, load_g, hole_g = _assemble(pp, pp.conductivity(T_k))
     M = (A + sp.diags((C / h).ravel())).tocsr()
     rhs = b + (C / h * T_old).ravel()
     # solve for the increment: CG's relative tolerance then applies to the change over the step (warm start
@@ -328,17 +417,26 @@ def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     else:
         d = _linear_solve(M, r0, np.zeros_like(r0), it)
     T = T_old + d.reshape(T_old.shape)
-    load_heat, _, flux_heat, q = _exchange(pp, T, load_g)
+    load_heat, _, flux_heat, q, hole = _exchange(pp, T, load_g, hole_g)
     stored = float(np.sum(C * (T - T_old)) / h)
-    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat), abs(stored), 1e-12)
-    err = abs(q + sum(flux_heat) - sum(load_heat) - stored) / scale
+    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat) + abs(hole), abs(stored), 1e-12)
+    err = abs(q + sum(flux_heat) - sum(load_heat) - hole - stored) / scale
+    if pp.active is not None:
+        T = np.where(act, T, np.nan)
     return BlockStep(T=T, load_heat_w=load_heat, flux_heat_w=flux_heat, source_w=q, stored_w=stored,
-                     energy_balance_error=err, cg_iterations=it[0] if M.shape[0] > DIRECT_MAX else None)
+                     energy_balance_error=err, cg_iterations=it[0] if M.shape[0] > DIRECT_MAX else None,
+                     hole_heat_w=hole)
 
 
 def coarsen3(T: np.ndarray) -> np.ndarray:
+    """Volume-average 2 x 2 x 2 blocks; NaN (removed) cells are left out, and a block of removed cells stays NaN."""
     nz, ny, nx = T.shape
-    return T[: nz - nz % 2, : ny - ny % 2, : nx - nx % 2].reshape(nz // 2, 2, ny // 2, 2, nx // 2, 2).mean(axis=(1, 3, 5))
+    b = T[: nz - nz % 2, : ny - ny % 2, : nx - nx % 2].reshape(nz // 2, 2, ny // 2, 2, nx // 2, 2)
+    if not np.isnan(b).any():
+        return b.mean(axis=(1, 3, 5))
+    n = (~np.isnan(b)).sum(axis=(1, 3, 5))
+    with np.errstate(invalid="ignore"):
+        return np.where(n > 0, np.nansum(b, axis=(1, 3, 5)) / np.maximum(n, 1), np.nan)
 
 
 def coarsen_face(a: np.ndarray) -> np.ndarray:

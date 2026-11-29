@@ -61,11 +61,9 @@ def spatial_targets(project: Project) -> list[dict]:
         t = c.size_m.z
         span = min(c.size_m.x, c.size_m.y)
         ratio = t / span if span > 0 else float("inf")
-        if c.cutouts:  # only the plate model represents cut-outs (with a thickness warning when thick)
-            models, default = ["plate"], "plate"
-        else:
-            models = (["plate"] if ratio <= PLATE_LIMIT else []) + ["block"]
-            default = "plate" if ratio <= PLATE_RATIO else "block"
+        # cut-outs go through the thickness: the plate masks them, the block extrudes the same mask through z
+        models = (["plate"] if ratio <= PLATE_LIMIT else []) + ["block"]
+        default = "plate" if ratio <= PLATE_RATIO else "block"
         out.append({"ref": f"component:{c.id}", "name": c.name, "kind": "component", "thickness_m": t,
                     "model": default, "models": models, "cutouts": len(c.cutouts)})
     for h in project.heat_sinks:

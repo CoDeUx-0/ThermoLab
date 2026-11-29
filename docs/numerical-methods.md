@@ -116,7 +116,16 @@ A held temperature (g = ∞) fixes T_f. Heat imposed on a face therefore enters 
 - Footprints, with the face(s) each one lies on.
 - A spreading resistance only where the footprint is not on the heat-input face. There, rise/heat is not a spreading resistance.
 
-**Model choice.** Thickness/span ≤ 0.10 defaults to the plate; ≤ 0.25 offers both models; above 0.25 the block is the only model. Two-way coupling remains plate-only.
+**Model choice.** Thickness/span ≤ 0.10 defaults to the plate; ≤ 0.25 offers both models; above 0.25 the block is the only model. The same rule holds for parts with cut-outs. Two-way coupling remains plate-only.
+
+**Cut-outs (§2.4).** The block uses the plate's mask: the same rasterisation (a cell column is solid when at least half of it is, 6 × 6 sub-samples), extruded through every z layer.
+
+- Removed cells leave the system (`fv3d` active mask): no conduction into them, identity rows, NaN in the solver, `null` in slices. The probe reads "cut-out" there.
+- Faces between solid and removed cells are hole walls with the plate's rule: Robin to the lumped air at the lumped h of the `cutouts` face, in series with the half cell. The h is rescaled so the staircase wall conductance (wall faces × cell edge × height) equals the lumped value.
+- Contacts, convection, wall connections, the heat-input face or patch and the heated layer are clipped to solid face cells or cells. Each keeps its lumped total on the remaining area. The volumetric source is spread over the remaining volume, and uniform connections over the remaining outer surface.
+- The grid estimate re-derives the half-grid outline from the solid fraction and keeps every exchange total, as the plate does.
+- A mask that leaves no solid cell, or that splits the part, is rejected with the plate's message. So is a heated patch lying entirely over a cut-out.
+- Result: `removed_cells` counts the removed plan columns, and each slice carries its own count.
 
 ### 2.4 Cut-outs (`engine/outline.py`, `fv2d.py`)
 
@@ -137,7 +146,9 @@ A component can carry through-thickness cut-outs: round holes or rectangles (slo
 - Removed cells are NaN in the solver and `null` in the API; the map and canvas show them as openings.
 - A part that cut-outs split into separate pieces is rejected, since the lumped model has one node per part.
 
-**Not supported:** the 3D block model (cut-out parts offer the plate model only), cut-outs that do not go through the part, and arbitrary polygons. A Gmsh / scikit-fem path stays the route for curved outlines that the staircase mask does not resolve.
+**3D block.** Cut-outs extrude the same mask through the block (§2.3) in the steady and the transient block field (§2.6).
+
+**Not supported:** cut-outs that do not go through the part (blind holes, pockets), and arbitrary polygons. A Gmsh / scikit-fem path stays the route for curved outlines that the staircase mask does not resolve.
 
 ### 2.5 Transient fields (`fv2d.step_plate`, `spatial_transient.py`, `spatial_coupled.py`)
 
@@ -197,6 +208,7 @@ on the 3D operator of §2.3, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/
 - **Linear solve.** The system is solved for the increment Tⁿ⁺¹ − Tⁿ (warm start from the previous step, CG relative residual 1e-12 on the increment). Up to 6,000 cells: sparse direct. Up to 30,000 cells: CG preconditioned by a kept sparse factor of an earlier step's matrix (refactored when CG needs more than 12 iterations; typically 2 factorizations per run and 4 iterations per step). Above that: Jacobi-preconditioned CG (≈ 300 iterations per step at 60k cells).
 - **Co-stepping.** As in §2.5: the lumped network is re-solved with the project's transient settings, and after each field step the block problem is rebuilt from that step's lumped state by the same builder as the steady block model (`spatial3d.block_problem`). That covers contacts over their regions, per-face convection on exposed area, uniform connections, the heat input face, the heated patch or heated layer, internal layers, and the part's power at that time (schedules included). Footprint coupling is decided per step.
 - **Heat capacity.** Per cell, from the component material's ρ c_p. A layer may give its own `rho_cp_j_m3k`; otherwise it takes the material's. Cells holding several layers use the volume average. The total is scaled to the lumped node capacitance (ρ c_p V of the material), so both models store the same heat per kelvin.
+- **Cut-outs.** The steady block's extruded mask (§2.3). Removed cells hold no heat, so the remaining cells share the lumped capacitance (ρ c_p of the solid volume). The hole walls convect at each step's lumped h. Removed cells are `null` in every frame.
 - **Junction.** The lumped junction node is massless: T_j = T_case + P·R_jc at every instant. A heated die layer in the block has the heat capacity of its share of the volume, so after a power step it can lag the lumped junction. Both histories are reported; the field's die includes the path that R_jc represents.
 - **Limits.** At most 200 field steps (the field steps every m lumped steps). The default cell budget is 20,000, and at most 60,000 is allowed.
 - **Runtime.** Demo power transistor, 5,400 s at 1 s, 200 field steps, fine + coarse + 2Δt runs: ≈ 20 s at 20k cells (with or without a tab / attach / die stack), ≈ 95 s at 60k cells.
@@ -204,9 +216,9 @@ on the 3D operator of §2.3, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/
 - **Outputs.** Times, plus block max / mean / min and the lumped node at every field step. With a heated layer, also its maximum and the lumped junction history. Then the peak, its time and 3D hot spot, and up to 21 frames (always including the peak). Each frame holds the top, mid and bottom cell layers and the x–z / y–z sections through the peak hot spot, rounded to 1 mK. Per-footprint histories and the worst per-step energy balance complete the result.
 - **Report.** The HTML report includes the block as a section 9 sub-section: block max / mean, the lumped node and, with a heated layer, its maximum and the lumped junction versus time (peak marked); the five slices at the peak on one shared colour range; peak, final and hot-spot statistics, the through-thickness difference, heat input, grid and time-step errors, energy balance, per-footprint peaks, warnings, notes and assumptions.
 
-**Not covered.** Cut-outs (as in §2.3), two-way coupling, and k(T) within a step (it is evaluated at the previous step).
+**Not covered.** Two-way coupling, and k(T) within a step (it is evaluated at the previous step).
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`, `test_spatial_transient_sink_coupled.py`, `test_fv3d_transient.py`, `test_spatial3d_transient.py`)
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`, `test_spatial_transient_sink_coupled.py`, `test_fv3d_transient.py`, `test_spatial3d_transient.py`, `test_fv3d_cutouts.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -259,6 +271,15 @@ on the 3D operator of §2.3, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/
 | 3D transient: kept-factor CG vs Jacobi CG | Same steps while the boundary data drift | Within 1e-8 K, fewer iterations, refactored only when needed |
 | 3D transient: long steps | Steady block field | Within 1e-6 K |
 | Transient block with k → ∞, same step | Lumped transient history | Block mean within 1e-4 K over a 15 K rise; span < 1e-4 K |
+| 3D cut-outs: thin block (2 layers), k_z → ∞, vs the masked plate (hole, notch, cut corner, hole walls, convecting edge) | Plate field, hole-wall and edge heat | Error ∝ 1/k_z: 8e-6 → 7.7e-8 of the span (k_z = 1e3 → 1e5); wall and edge heat within 1e-6 |
+| 3D cut-outs: loads given over removed cells | Totals over solid cells only | Exact to 1e-12; balance < 1e-10 |
+| 3D cut-outs: transient step, direct and kept-factor CG | Energy: source + flux in − outflow − hole walls = stored | < 1e-9 |
+| 3D cut-outs: centred round hole (`outline` mask), symmetric loads | x, y mirror and x ↔ y symmetry | < 1e-9 of the span |
+| 3D cut-outs: empty mask; slot splitting the part | Must be rejected | Solver error; "separate pieces" from both plate and block sub-models |
+| 3D cut-outs: grid convergence, hole on cell faces, 4 levels | Order of convergence | Hole-wall heat second order (ratios 4.01, 4.04); block mean order 4/3 (ratios 2.59, 2.58, as re-entrant corners allow) |
+| Holed demo board, block (4 layers) vs plate, k = 50 W/m·K | Plate sub-model | Mean +0.054 K and max +0.19 K over a 38.7 K span; same removed cells; hole-wall heat +0.12 %; balance 4e-11 |
+| Holed block sub-model, k → ∞ | Lumped temperature | Mean within 1e-5 K, span < 1e-3 K |
+| Transistor with a 2 mm hole, transient, k → ∞, same step | Lumped transient history | Block mean within 1e-4 K (output rounding) over a 15 K rise; balance < 1e-8, removed cells null in every frame |
 | Transient block run to steady state (40,000 s) | Steady block sub-model field | Within 5e-4 K (frames stored to 1 mK) |
 | Layered transient block (tab, attach, heated die), 20k cells | Energy balance per step | < 1e-8 (observed 4e-10); the die is the hottest point |
 

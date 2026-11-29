@@ -256,6 +256,8 @@ export interface SpatialSlice {
   temperature_k: (number | null)[][]
   /** block face this layer lies on (footprints on it are drawn), null for interior layers and sections */
   face: BlockFace | null
+  /** cells of this slice inside a cut-out (null in temperature_k) */
+  removed_cells?: number
 }
 
 export interface SpatialResult {
@@ -284,7 +286,7 @@ export interface SpatialResult {
   y_m: number[]
   /** rows = y (ny), columns = x (nx), kelvin; null where the cell is cut out of the part */
   temperature_k: (number | null)[][]
-  /** cells removed by component cut-outs (plate model) */
+  /** cells removed by component cut-outs (plate model; block model: plan cell columns, removed through z) */
   removed_cells?: number
   stats: {
     min_k: number; max_k: number; mean_k: number; hotspot_m: [number, number]
@@ -321,7 +323,7 @@ export interface SpatialResult {
   time_convergence?: { compared_step_s: number; compared_step_min_s?: number | null; estimated_error_k: number | null; at_time_s?: number | null }
 }
 
-export type TransientFrame = { time_s: number; temperature_k?: (number | null)[][]; slices?: Record<SpatialSlice['id'], number[][]>
+export type TransientFrame = { time_s: number; temperature_k?: (number | null)[][]; slices?: Record<SpatialSlice['id'], (number | null)[][]>
   lo_k?: number; scale_k?: number; q?: string }
 
 /** Extra statistics of a transient field (on `stats`). */

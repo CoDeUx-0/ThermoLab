@@ -16,6 +16,10 @@ heat per kelvin. The lumped junction node (when R_jc is given) is massless: T_j 
 instant. A heated die layer in the block has the heat capacity of its share of the volume (its own rho c_p if
 given), so the field's die can lag the lumped junction when the power changes quickly.
 
+Cut-outs: the steady block's extruded plan mask (engine.spatial3d); removed cells carry no heat capacity, so
+the remaining cells share the lumped capacitance (rho c_p of the solid volume), and hole walls convect with the
+lumped cut-out wall h at every step. Removed cells are NaN in the solver and null in slices and frames.
+
 With the same step as the lumped model and k -> infinity the block mean reproduces the lumped temperature
 history (tested). Runs are capped at MAX_FIELD_STEPS_3D field steps (the field steps every m lumped steps,
 with the boundary data at the end of each field step) and at MAX_CELLS_T cells (default DEFAULT_CELLS_T).
@@ -38,7 +42,7 @@ from .enclosure import ValidationFailed, build
 from .errors import Cancelled, ModelError, SolverError
 from .solver import TransientSettings, solve_transient
 from .spatial import C0, SpatialError, _k_desc, spatial_targets
-from .spatial3d import Spatial3DError, _rect_abs, block_problem, block_setup, coarse_problem
+from .spatial3d import Spatial3DError, _rect_abs, _rows, across_axis, block_problem, block_setup, coarse_problem
 
 MAX_FIELD_STEPS_3D = 200
 MAX_FRAMES_3D = 21
@@ -47,7 +51,8 @@ MAX_CELLS_T = 60_000
 
 
 def _r(a: np.ndarray, d: int = 3) -> list:
-    return np.round(np.asarray(a, float), d).tolist()
+    a = np.asarray(a, float)
+    return _rows(a, d) if a.ndim == 2 else np.round(a, d).tolist()
 
 
 def transient_block_analysis(project: Project, target: str, cells_long: int = 400, k_override: float | None = None,
@@ -102,6 +107,9 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
 
     def caps(nx_, ny_, nz_) -> np.ndarray:
         w = S.rho_cp_cells(nx_, ny_, nz_)  # cells have equal volume: weight by rho c_p
+        a3 = S.active3(nx_, ny_, nz_)
+        if a3 is not None:  # cut-out cells store nothing; the remaining material holds the lumped capacitance
+            w = w * a3
         return cap_total * w / w.sum()
 
     C_f, C_c = caps(nx, ny, nz), caps(nx // 2, ny // 2, nz // 2)
@@ -134,8 +142,11 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         if not meta:
             meta.update(footprints=fps, uniform=uniform)
             st["fine"] = np.full((nz, ny, nx), float(T_init))
-            st["half"] = st["fine"].copy()
             st["coarse"] = np.full((nz // 2, ny // 2, nx // 2), float(T_init))
+            if S.act3 is not None:  # removed cells: NaN from the start
+                st["fine"][~S.act3] = np.nan
+                st["coarse"][~S.active3(nx // 2, ny // 2, nz // 2)] = np.nan
+            st["half"] = st["fine"].copy()
         if h > 0:
             dt = t - st["t_last"]
             t0 = time.perf_counter()
@@ -149,12 +160,13 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
             rec["balance"].append(s.energy_balance_error)
             if s.cg_iterations is not None:
                 rec["cg"].append(s.cg_iterations)
-            rec["grid"].append(float(np.max(np.abs(fv3d.coarsen3(s.T) - sc.T))))
+            gd = np.abs(fv3d.coarsen3(s.T) - sc.T)
+            rec["grid"].append(float(np.nanmax(gd)) if np.isfinite(gd).any() else 0.0)
             if st["k"] % 2 == 0 or last:
                 sh = fv3d.step_block(pp, st["half"], C_f, t - st["t_half"], st["cache_h"])
                 st["half"], st["t_half"] = sh.T, t
                 if st["k"] % 2 == 0:
-                    rec["dt"].append(float(np.max(np.abs(sh.T - s.T))))
+                    rec["dt"].append(float(np.nanmax(np.abs(sh.T - s.T))))
             rec["solve_s"] += time.perf_counter() - t0
         F = st["fine"]
         rec["coupling"].append({f["ref"]: f["coupling"] for f in fps})  # can change sign over a run
@@ -163,9 +175,9 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         rec["junction"].append(T.get(jnode))
         rec["power"].append(power_at(t))
         rec["fields"].append(F.astype(np.float32))
-        rec["max"].append(float(F.max()))
-        rec["mean"].append(float(F.mean()))
-        rec["min"].append(float(F.min()))
+        rec["max"].append(float(np.nanmax(F)))
+        rec["mean"].append(float(np.nanmean(F)))
+        rec["min"].append(float(np.nanmin(F)))
         if die_mask is not None:
             rec["die_max"].append(float(F[die_mask].max()))
         mean_i, max_i = [], []
@@ -173,7 +185,7 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
             num = den = 0.0
             mx = -np.inf
             for f, mk, _a, _rect in fp["regions"]:
-                lay = layer_of[f](F)
+                lay = np.nan_to_num(layer_of[f](F), nan=0.0)  # masks are zero over cut-outs
                 num += float((lay * mk).sum())
                 den += float(mk.sum())
                 mx = max(mx, float(lay[mk > 0].max()))
@@ -196,7 +208,7 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
     mx = np.array(rec["max"])
     ip = int(np.argmax(mx))
     Fp = rec["fields"][ip].astype(float)
-    k_, j_, i_ = np.unravel_index(int(np.argmax(Fp)), Fp.shape)
+    k_, j_, i_ = np.unravel_index(int(np.nanargmax(Fp)), Fp.shape)
     hot = [lo[0] + float(xs[i_]), lo[1] + float(ys[j_]), lo[2] + float(zs[k_])]
     dev = np.array(rec["mean"]) - np.array(rec["lumped"])
     idev = int(np.argmax(np.abs(dev)))
@@ -210,7 +222,8 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         arr = cuts[id_](Fp)
         return {"id": id_, "label": label, "plane_axes": list(axes), "origin_m": [float(origin[0]), float(origin[1])],
                 "size_m": [float(size[0]), float(size[1])], "cells": [int(arr.shape[1]), int(arr.shape[0])],
-                "x_m": a.tolist(), "y_m": b.tolist(), "temperature_k": _r(arr, 4), "face": face}
+                "x_m": a.tolist(), "y_m": b.tolist(), "temperature_k": _r(arr, 4), "face": face,
+                "removed_cells": int(np.isnan(arr).sum())}
 
     slices = [
         sl("top", "Top cell layer", "xy", (lo[0], lo[1]), (L[0], L[1]), xs, ys, "zmax"),
@@ -284,6 +297,10 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
     m_ = S.material
     patch = ("" if heat_area_fraction >= 1 else
              f" over a centred patch of {100 * heat_area_fraction:.0f} % of the face area (same aspect ratio)")
+    if P.cutouts:
+        cut_txt = (f"{len(P.cutouts)} cut-out(s) through the part, as in the steady block model: the plate outline "
+                   "mask extruded through the full height; removed cells carry no heat capacity and their walls "
+                   "convect with the lumped cut-out wall h at each step.")
     if S.layers:
         body = ("Layered block, from the " + str(S.heat_input) + " face inward: "
                 + "; ".join(f"{ly.get('name') or f'layer {i + 1}'} {ly['thickness_m'] * 1e3:.3g} mm, k = {ly['k_w_mk']:g} W/m·K"
@@ -312,6 +329,11 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         "step).",
         "One-way coupling: the 3D result is not fed back into the lumped network.",
     ]
+    if P.cutouts:
+        assumptions.append(cut_txt)
+    if S.dropped:
+        warnings.append("No solid cell is left on this grid for: " + ", ".join(sorted(S.dropped))
+                        + "; that lumped exchange is left out of the field. Use a larger cell budget.")
     if meta["uniform"]:
         assumptions.append("Connections without a defined location are spread uniformly over the whole surface: "
                            + "; ".join(meta["uniform"]) + ".")
@@ -325,7 +347,6 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         assumptions.append(f"The field steps every {m} lumped steps ({m * tc.time_step_s:g} s; at most "
                            f"{max_field_steps} field steps), with the boundary data at the end of each field step.")
     thin = int(np.argmin(L))
-    across = {0: Fp[:, :, -1] - Fp[:, :, 0], 1: Fp[:, -1, :] - Fp[:, 0, :], 2: Fp[-1] - Fp[0]}[thin]
     cg = rec["cg"]
     top = slices[0]
     elapsed = time.perf_counter() - t_start
@@ -343,6 +364,7 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
         "plane_axes": top["plane_axes"], "origin_m": top["origin_m"], "size_m": top["size_m"],
         "thickness_m": L[2], "cells": [nx, ny], "cells_3d": [nx, ny, nz],
         "x_m": top["x_m"], "y_m": top["y_m"], "temperature_k": top["temperature_k"],  # top layer at the peak
+        "removed_cells": int((~S.act2).sum()) if S.act2 is not None else 0,  # plan cell columns removed (through z)
         "slices": slices, "heat_input": S.heat_input if powered else None,
         "layers": S.layers, "heat_area_fraction": heat_area_fraction, "heated_layer": die,
         "time": {"duration_s": tc.duration_s, "lumped_step_s": tc.time_step_s, "field_step_s": m * tc.time_step_s,
@@ -354,13 +376,13 @@ def transient_block_analysis(project: Project, target: str, cells_long: int = 40
                    **({"junction_k": _r(rec["junction"], 4)} if all(v is not None for v in rec["junction"]) else {})},
         "frames": frames,
         "stats": {
-            "min_k": float(Fp.min()), "max_k": float(mx[ip]), "mean_k": float(rec["mean"][ip]),
+            "min_k": float(np.nanmin(Fp)), "max_k": float(mx[ip]), "mean_k": float(rec["mean"][ip]),
             "peak_time_s": float(times[ip]), "hotspot_m": hot[:2], "hotspot_3d_m": hot,
             "lumped_temperature_k": float(rec["lumped"][ip]), "mean_minus_lumped_k": float(dev[ip]),
             "final_max_k": float(mx[-1]), "final_mean_k": float(rec["mean"][-1]),
             "final_lumped_k": float(rec["lumped"][-1]),
             "max_mean_minus_lumped_k": float(dev[idev]), "max_deviation_time_s": float(times[idev]),
-            "through_thickness_max_k": float(np.max(np.abs(across))), "thinnest_axis": "xyz"[thin],
+            "through_thickness_max_k": across_axis(Fp, S.act3, thin), "thinnest_axis": "xyz"[thin],
             "energy_balance_error": max(rec["balance"]) if rec["balance"] else 0.0,
             "iterations": len(times) - 1,
             "heat_in_w": float(rec["power"][ip]),
