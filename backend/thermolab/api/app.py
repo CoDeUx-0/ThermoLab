@@ -340,10 +340,12 @@ def _transient_model(p, body: SpatialRequest) -> str:
 
 def _solve_transient_field(p, body: SpatialRequest, base: dict, progress=None, should_cancel=None) -> dict:
     if _transient_model(p, body) == "block":  # same heat-input / layer validation as the steady block model
+        # an explicit request above MAX_FIELD_STEPS_3D is capped by the engine, with a note in the result; when the
+        # request leaves field_steps out (2D default 300), the 3D default is the cap itself, without a note
+        steps = body.field_steps if "field_steps" in body.model_fields_set else MAX_FIELD_STEPS_3D
         return transient_block_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk, body.heat_input,
                                         [ly.model_dump() for ly in body.layers], body.heat_area_fraction,
-                                        body.max_cells, min(body.field_steps, MAX_FIELD_STEPS_3D),
-                                        progress=progress, should_cancel=should_cancel)
+                                        body.max_cells, steps, progress=progress, should_cancel=should_cancel)
     if body.coupling == "two_way":
         return coupled_transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk,
                                                   body.field_steps, base["result"], progress=progress,
