@@ -11,7 +11,7 @@ from thermolab.engine import fv2d
 from thermolab.engine.runner import run_steady, run_transient
 from thermolab.engine.spatial import SpatialError, spatial_analysis
 from thermolab.engine.spatial_transient import (FRAME_STEP_K, decode_frame, field_pair_ends,
-                                                 field_step_ends, transient_spatial_analysis)
+                                                 field_step_ends, transient_spatial_analysis, work_fraction)
 from thermolab.model import Cutout
 
 
@@ -180,3 +180,46 @@ def test_frames_decode_within_the_quantisation_step(short_project):
     ref = np.array([[np.nan if v is None else v for v in row] for row in r["temperature_k"]], float)
     assert np.array_equal(np.isnan(F), np.isnan(ref)) and np.isnan(F).sum() == r["removed_cells"] > 0
     assert np.nanmax(np.abs(F - ref)) <= step / 2 + 1e-4  # peak field is rounded to 1e-4 K
+
+
+def test_kept_factor_steps_match_direct_steps():
+    """step_plate with a factor cache (CG preconditioned by an earlier step's factor) gives the direct solution to
+    round-off while the boundary data and the step change, and factors far fewer times than it steps."""
+    nx, ny = 30, 20
+    act = np.ones((ny, nx), bool)
+    act[6:11, 10:16] = False
+    src = np.zeros((ny, nx))
+    src[2:6, 2:6] = 5e3
+    C = np.full((ny, nx), 1.2)
+    T_d = T_c = np.where(act, 300.0, np.nan)
+    cache: dict = {}
+    for i, h in enumerate([1, 1, 2, 2, 3, 3, 5, 5, 8, 8] + [10] * 10):
+        g = 6.0 + 0.05 * i  # convection drifting as in a run
+        pp = fv2d.PlateProblem(0.12, 0.08, nx, ny, 0.0016, _const_k(20.0),
+                               loads=[fv2d.Load("c", np.full((ny, nx), g), 300.0 + 0.2 * i)],
+                               source_w_m2=src, active=act, hole_h_w_m2k=6.0, hole_temperature_k=305.0)
+        d = fv2d.step_plate(pp, T_d, C, float(h))
+        c = fv2d.step_plate(pp, T_c, C, float(h), cache)
+        T_d, T_c = d.T, c.T
+        assert np.nanmax(np.abs(T_c - T_d)) < 1e-9
+        out = sum(c.load_heat_w.values()) + c.hole_heat_w
+        assert abs(c.source_w - out - c.stored_w) < 1e-10 * c.source_w
+    assert cache["factorizations"] <= 8 and cache["cg_iterations"] > 0
+
+
+def test_work_fraction_weighs_steps_by_their_measured_cost():
+    # 3600 lumped steps at 1 ms; 360 field steps, 300 of them clustered early, at 10 ms
+    assert work_fraction(0, 3600, 0, 360, 0.0, 0.0) == 0.0
+    f = work_fraction(400, 3600, 300, 360, 0.4, 3.0)
+    assert f == pytest.approx(3.4 / (3.4 + 3.2 + 0.6))  # done / (done + 3200 x 1 ms + 60 x 10 ms)
+    assert 400 / 3600 < f  # the simulated-time fraction would understate the work done
+    assert work_fraction(3600, 3600, 360, 360, 3.6, 3.6) == pytest.approx(1.0)
+    # before any field step is timed it counts as a lumped step
+    assert work_fraction(10, 100, 0, 10, 0.01, 0.0) == pytest.approx(10 / 110)
+
+
+def test_progress_reports_the_work_fraction(short_project):
+    seen = []
+    transient_spatial_analysis(short_project, "component:pcb", 20, progress=lambda f, ph: seen.append(f))
+    assert len(seen) == 61 and seen[0] == 0.0 and seen[-1] == pytest.approx(1.0, abs=0.05)
+    assert all(0.0 <= f <= 1.0 for f in seen)

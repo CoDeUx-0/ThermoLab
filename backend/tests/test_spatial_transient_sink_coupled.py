@@ -8,7 +8,7 @@ from thermolab.engine.enclosure import build
 from thermolab.engine.runner import run_steady, run_transient
 from thermolab.engine.solver import TransientSettings, solve_transient
 from thermolab.engine.spatial import SpatialError, spatial_analysis
-from thermolab.engine.spatial_coupled import coupled_transient_spatial_analysis
+from thermolab.engine.spatial_coupled import _peaks, coupled_transient_spatial_analysis, expected_rounds
 from thermolab.engine.spatial_transient import decode_frame, transient_spatial_analysis
 
 
@@ -105,6 +105,68 @@ def test_two_way_raises_the_cpu_peak(demo_two_way):
     assert cpu["coupled_peak_k"] >= cpu["network_peak_k"] and cpu["delta_k"] > 1.0
     pcb = next(x for x in c["components"] if x["id"] == "pcb")
     assert pcb["delta_k"] < 0  # with the spreading resistance less heat reaches the board node
+
+
+def test_corrected_peaks_are_those_of_the_transient_with_the_added_resistances(demo_two_way):
+    """The corrected peaks come from the lumped solution co-stepped in the last round (no separate re-run): they must
+    equal a plain transient run with the converged resistances, part by part, each from its own series."""
+    p, _, r = demo_two_way
+    extra = {e["edge_id"]: e["added_resistance_k_w"] for e in r["coupling"]["edges"]}
+    tr = run_transient(p, extra)
+    for x in r["coupling"]["components"]:
+        comp = next(c for c in p.components if c.id == x["id"])
+        role = comp.limit_basis if any(s["component_id"] == comp.id and s["role"] == comp.limit_basis
+                                       for s in tr["series"]) else "case"
+        own = next(s for s in tr["series"] if s["component_id"] == comp.id and s["role"] == role)
+        assert x["basis"] == role
+        assert x["coupled_peak_k"] == pytest.approx(own["max_k"], abs=1e-9)
+        assert x["coupled_peak_time_s"] == tr["times_s"][own["temperature_k"].index(own["max_k"])]
+
+
+def test_parts_on_one_board_are_corrected_independently(demo_two_way):
+    """Regression for near-equal corrections of the CPU and VRM junctions (+22.4 K each on the full demo): each part's
+    rise comes from its own series and its own added resistance. With a resistance on the VRM attach only, the VRM
+    junction rises by about q R while the CPU barely moves; the near-equal totals are a coincidence of q R minus the
+    board cooling caused by the CPU's own resistance."""
+    p, base, r = demo_two_way
+    R = {e["edge_id"]: e["added_resistance_k_w"] for e in r["coupling"]["edges"]}
+    b = _peaks(p, base)
+    only_vrm = _peaks(p, run_transient(p, {"conn:c_vrm_pcb": R["conn:c_vrm_pcb"]}))
+    d_vrm = only_vrm["vrm"]["peak_k"] - b["vrm"]["peak_k"]
+    d_cpu = only_vrm["cpu"]["peak_k"] - b["cpu"]["peak_k"]
+    assert d_vrm > 10 and abs(d_cpu) < 0.05 * d_vrm
+    vrm_q = next(e for e in r["coupling"]["edges"] if e["edge_id"] == "conn:c_vrm_pcb")["coupled_peak_heat_w"]
+    assert d_vrm == pytest.approx(vrm_q * R["conn:c_vrm_pcb"], rel=0.25)  # ~ q R, less the board cooling
+    synthetic = {"times_s": [0.0, 1.0, 2.0], "series": [
+        {"component_id": "cpu", "role": "junction", "temperature_k": [300.0, 340.0, 330.0]},
+        {"component_id": "cpu", "role": "case", "temperature_k": [300.0, 335.0, 325.0]},
+        {"component_id": "vrm", "role": "junction", "temperature_k": [300.0, 310.0, 320.0]},
+        {"component_id": "vrm", "role": "case", "temperature_k": [300.0, 308.0, 318.0]}]}
+    pk = _peaks(p, synthetic)
+    assert (pk["cpu"]["peak_k"], pk["cpu"]["time_s"]) == (340.0, 1.0)
+    assert (pk["vrm"]["peak_k"], pk["vrm"]["time_s"]) == (320.0, 2.0)
+
+
+def test_expected_rounds():
+    assert expected_rounds([], 0.01, 8) == 3 and expected_rounds([1.0], 0.01, 8) == 3
+    assert expected_rounds([1.0], 0.01, 2) == 2  # never beyond max_iter
+    assert expected_rounds([1.0, 0.1], 0.01, 8) == 3  # contraction 0.1: one more round reaches 0.01
+    assert expected_rounds([1.0, 0.5], 0.01, 8) == 2 + 6  # 0.5^6 x 0.5 < 0.01
+    assert expected_rounds([1.0, 0.1, 0.003], 0.01, 8) == 3  # converged
+    assert expected_rounds([1.0, 0.1, 0.2], 0.01, 8) == 8  # diverging: the cap
+
+
+def test_two_way_progress_spans_the_rounds(short_project):
+    seen = []
+    r = coupled_transient_spatial_analysis(short_project, "component:pcb", 20,
+                                           progress=lambda f, ph, d: seen.append((f, ph, d)))
+    n = r["coupling"]["iterations"]
+    assert {d["round"] for _, _, d in seen} == set(range(1, n + 1))
+    assert all(ph.startswith(f"Coupling round {d['round']}: ") for _, ph, d in seen)
+    assert all(0.0 <= f <= 1.0 and d["rounds_expected"] >= d["round"] for f, _, d in seen)
+    first = [f for f, _, d in seen if d["round"] == 1]
+    assert max(first) <= 1.0 / 3 + 1e-9  # round 1 of an expected 3 covers at most a third of the bar
+    assert seen[-1][0] > 0.9
 
 
 def test_two_way_restrictions(short_project):

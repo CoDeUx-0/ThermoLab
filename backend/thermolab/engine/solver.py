@@ -79,6 +79,15 @@ class _Assembler:
         self.unknown = net.unknown_ids
         self.index = {nid: i for i, nid in enumerate(self.unknown)}
         self.n = len(self.unknown)
+        # vectorised assembly: conductor end indices (-1 for a fixed-temperature node) and the one-sided conductors
+        ia = np.array([self.index.get(c.a, -1) for c in net.conductors], dtype=int)
+        ib = np.array([self.index.get(c.b, -1) for c in net.conductors], dtype=int)
+        self._a_in, self._b_in = np.flatnonzero(ia >= 0), np.flatnonzero(ib >= 0)
+        self._ra, self._rb = ia[self._a_in], ib[self._b_in]
+        self._both = np.flatnonzero((ia >= 0) & (ib >= 0))
+        self._ba, self._bb = ia[self._both], ib[self._both]
+        self._one = [(k, int(ia[k]), c.b) if ia[k] >= 0 else (k, int(ib[k]), c.a)
+                     for k, c in enumerate(net.conductors) if (ia[k] >= 0) != (ib[k] >= 0)]
 
     def evaluate(self, T: dict[str, float], t: float | None) -> list[tuple[float, Calc]]:
         out = []
@@ -97,23 +106,17 @@ class _Assembler:
 
     def assemble(self, G: list[tuple[float, Calc]], T: dict[str, float], t: float | None):
         A = np.zeros((self.n, self.n))
-        b = np.zeros(self.n)
-        for nid, i in self.index.items():
-            b[i] += self.net.nodes[nid].heat_at(t)
-        for c, (g, _) in zip(self.net.conductors, G):
-            ia, ib = self.index.get(c.a), self.index.get(c.b)
-            if ia is not None:
-                A[ia, ia] += g
-                if ib is not None:
-                    A[ia, ib] -= g
-                else:
-                    b[ia] += g * T[c.b]
-            if ib is not None:
-                A[ib, ib] += g
-                if ia is not None:
-                    A[ib, ia] -= g
-                else:
-                    b[ib] += g * T[c.a]
+        b = np.array([self.net.nodes[nid].heat_at(t) for nid in self.unknown], dtype=float).reshape(self.n)
+        if not G:
+            return A, b
+        g = np.fromiter((gg for gg, _ in G), dtype=float, count=len(G))
+        np.add.at(A, (self._ra, self._ra), g[self._a_in])
+        np.add.at(A, (self._rb, self._rb), g[self._b_in])
+        gb = g[self._both]
+        np.add.at(A, (self._ba, self._bb), -gb)
+        np.add.at(A, (self._bb, self._ba), -gb)
+        for k, i, fixed in self._one:  # one end at a fixed temperature: it goes to the right-hand side
+            b[i] += g[k] * T[fixed]
         return A, b
 
     def boundary_temperatures(self) -> dict[str, float]:
@@ -318,12 +321,20 @@ def solve_transient(net: ThermalNetwork, settings: TransientSettings,
         on_step(0.0, 0.0, dict(T), G0)
 
     x_old = np.array([T[nid] for nid in asm.unknown])
+    x_prev, h_prev = None, None
     max_picard = 0
     nonlinear = net.is_nonlinear or any(c.time_dependent for c in net.conductors)
     for step in range(1, nsteps + 1):
         t = min(step * dt, settings.duration_s)
         h = t - (step - 1) * dt
         x = x_old.copy()
+        if net.is_nonlinear and x_prev is not None:
+            # first Picard iterate: linear extrapolation of the last two steps (the converged answer is the same
+            # fixed point to within the tolerance; it typically saves one conductance evaluation per step)
+            xp = x_old + (x_old - x_prev) * (h / h_prev)
+            if np.all(xp > 0):
+                x = xp
+                T.update(zip(asm.unknown, x.tolist()))
         converged = False
         G = G0
         for it in range(1, (settings.max_iterations if nonlinear else 1) + 1):
@@ -345,7 +356,7 @@ def solve_transient(net: ThermalNetwork, settings: TransientSettings,
                               "Reduce the time step.")
         if np.any(x <= 0):
             raise SolverError("non_physical", f"Non-positive absolute temperature at t = {t:g} s")
-        x_old = x
+        x_prev, h_prev, x_old = x_old, h, x
         if on_step:
             on_step(t, h, dict(T), G)
         if step % settings.output_every == 0 or step == nsteps:

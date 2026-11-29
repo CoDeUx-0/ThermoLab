@@ -322,11 +322,25 @@ export function SpatialPanel() {
   )
 }
 
-/** Live state of a background transient-field solve: bar, percentage of simulated time, elapsed and an estimate of
- * the time left (linear in simulated time: every lumped step costs about the same), and Cancel. */
+/** Shown before an estimate of the time left: the first steps (start-up, first factorisations, the field steps
+ * clustered after t = 0) say little about the rest. */
+const ETA_MIN_FRACTION = 0.05
+const ETA_MIN_ELAPSED_S = 2
+
+/** Time left from the engine's share of the work done (lumped and field steps weighted by their measured cost; two-way
+ * coupling: rounds done of rounds expected), or null while that share is too small to extrapolate. */
+function timeLeftS(workFraction: number, elapsedS: number): number | null {
+  if (!(workFraction >= ETA_MIN_FRACTION) || !(elapsedS >= ETA_MIN_ELAPSED_S) || workFraction > 1) return null
+  return elapsedS * (1 - workFraction) / workFraction
+}
+
+/** Live state of a background transient-field solve: bar and percentage of the work done, elapsed, the coupling round
+ * (two-way), an estimate of the time left, and Cancel. */
 function SolveProgress({ job, onCancel }: { job: SpatialJobState; onCancel: () => void }) {
   const pct = Math.min(100, Math.floor(job.progress * 100))
-  const left = job.progress >= 0.05 && job.elapsedS >= 1 && !job.cancelling ? job.elapsedS * (1 - job.progress) / job.progress : null
+  const left = job.cancelling || job.status !== 'running' ? null : timeLeftS(job.workFraction, job.elapsedS)
+  const rounds = job.round !== null && job.roundsExpected !== null
+    ? `round ${job.round} of ${job.round >= job.roundsExpected ? job.roundsExpected : `~${job.roundsExpected}`}` : null
   const label = job.cancelling ? 'Cancelling: stopping at the next time step…'
     : job.status === 'queued' ? 'Waiting for a free solver…' : `${job.phase}…`
   return (
@@ -338,12 +352,12 @@ function SolveProgress({ job, onCancel }: { job: SpatialJobState; onCancel: () =
           className={job.cancelling ? 'opacity-40' : ''} title="Stop the solve; nothing is stored"
           onClick={() => { if (!job.cancelling) onCancel() }}>{job.cancelling ? 'Cancelling' : 'Cancel'}</Button>
       </div>
-      <div role="progressbar" aria-label="Transient field solve, share of simulated time" aria-valuemin={0} aria-valuemax={100}
-        aria-valuenow={pct} aria-valuetext={`${pct}% of simulated time`} className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-raised">
+      <div role="progressbar" aria-label="Transient field solve, share of the work done" aria-valuemin={0} aria-valuemax={100}
+        aria-valuenow={pct} aria-valuetext={`${pct}% done${rounds ? `, ${rounds}` : ''}`} className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-raised">
         <div className={`h-full rounded-full transition-[width] duration-300 ${job.cancelling ? 'bg-fg-subtle' : 'bg-accent'}`} style={{ width: `${pct}%` }} />
       </div>
       <div className="mt-1 flex justify-between gap-2 text-[11px] tabular-nums text-fg-subtle">
-        <span>Elapsed {fmtDuration(job.elapsedS)}</span>
+        <span>Elapsed {fmtDuration(job.elapsedS)}{rounds ? ` · ${rounds}` : ''}</span>
         <span>{job.cancelling ? 'Nothing will be stored' : left === null ? (job.status === 'queued' ? '' : 'Estimating time left…') : `About ${fmtDuration(Math.max(1, left))} left`}</span>
       </div>
     </div>

@@ -14,16 +14,47 @@ module feeds it back by an outer fixed-point iteration:
   3. put R_sp in series with that part's lumped connection (runner._add_series_resistance), re-run the lumped
      transient and the field on it, and repeat until every added resistance changes by less than `tol` (relative).
 
-The corrected component peaks come from the lumped transient with the converged resistances; they are reported
-against the stored transient run, which is not modified. With k -> infinity the plate is isothermal, R_sp -> 0 and
+The corrected component peaks come from the lumped transient with the converged resistances (the lumped solution
+co-stepped in the last field round, which is that transient: same network, settings and output interval); they are
+reported against the stored transient run, which is not modified. Each part's peak is read from its own series on
+its limit basis (junction, else case), so parts that share a board are corrected independently. With k -> infinity the plate is isothermal, R_sp -> 0 and
 the correction vanishes (tested).
 """
 
 from __future__ import annotations
 
+import math
+
 from ..model import Project
 from .spatial import SpatialError
 from .spatial_transient import MAX_FIELD_STEPS, transient_spatial_analysis
+
+FIRST_GUESS_ROUNDS = 3  # rounds expected before any convergence history: one-way, corrected, confirming
+
+
+def expected_rounds(changes: list[float], tol: float, max_iter: int) -> int:
+    """Rounds the fixed point is expected to need, from the relative changes seen so far (one per finished round;
+    the first is 1 by definition, from no added resistance). Before a contraction ratio is known: FIRST_GUESS_ROUNDS.
+    After that, geometric convergence at the last observed ratio rho: j more rounds with rho^j c_k < tol. An estimate
+    for the progress report only; it never limits the iteration."""
+    k = len(changes)
+    if k and changes[-1] < tol:
+        return k
+    if k < 2:
+        return min(max_iter, max(FIRST_GUESS_ROUNDS, k + 1))
+    rho = min(0.9, changes[-1] / changes[-2]) if changes[-2] > 0 else 0.9
+    j = math.log(tol / changes[-1]) / math.log(rho) if rho > 0 else 1.0
+    return min(max_iter, k + max(1, math.ceil(j - 0.05)))  # 0.05: a ratio estimated from one pair is not exact
+
+
+def _transient_dict(project: Project, res) -> dict:
+    """The parts of runner.run_transient's result that _peaks reads, from a solver.TransientResult."""
+    series = []
+    for c in project.components:
+        for nid, role in ((f"component:{c.id}", "case"), (f"junction:{c.id}", "junction")):
+            if nid in res.temperatures_k:
+                series.append({"node_id": nid, "component_id": c.id, "role": role, "temperature_k": res.temperatures_k[nid]})
+    return {"status": "converged", "times_s": res.times_s, "series": series, "solver": {"steps": res.steps}}
 
 
 def _peaks(project: Project, tr: dict) -> dict[str, dict]:
@@ -66,8 +97,10 @@ def coupled_transient_spatial_analysis(project: Project, target: str, cells_long
                                        k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS,
                                        base_transient: dict | None = None, tol: float = 0.01,
                                        max_iter: int = 8, *, progress=None, should_cancel=None) -> dict:
-    """Each round is a full lumped transient + field run; `progress(fraction, phase)` reports the fraction of the
-    current round (phase names the round, the total is not known in advance); `should_cancel` stops any round."""
+    """Each round is a full lumped transient + field run. `progress(fraction, phase, detail)` reports the expected
+    fraction of the whole job: (finished rounds + work fraction of the current round) / expected rounds
+    (expected_rounds, revised after every round, so the fraction can step back when the estimate grows); `detail`
+    carries round, rounds_expected and round_fraction. `should_cancel` stops any round."""
     from .runner import run_transient  # local import: runner imports nothing from here
 
     if not target.startswith("component:"):
@@ -76,10 +109,17 @@ def coupled_transient_spatial_analysis(project: Project, target: str, cells_long
     base = base_transient if base_transient is not None else run_transient(project)
     if base.get("status") != "converged":
         raise SpatialError("two-way coupling needs a converged transient run")
-    def hooks(rnd: int) -> dict:
-        prog = (lambda f, ph: progress(f, f"Coupling round {rnd}: {ph}")) if progress else None
-        return {"progress": prog, "should_cancel": should_cancel}
+    changes: list[float] = []
 
+    def hooks(rnd: int) -> dict:
+        n_exp = max(rnd, expected_rounds(changes, tol, max_iter))
+
+        def prog(f: float, ph: str, detail: dict | None = None) -> None:
+            progress(min(1.0, (rnd - 1 + f) / n_exp), f"Coupling round {rnd}: {ph}",
+                     {"round": rnd, "rounds_expected": n_exp, "round_fraction": f})
+        return {"progress": prog if progress else None, "should_cancel": should_cancel, "lumped_out": lumped}
+
+    lumped: dict = {}
     field = transient_spatial_analysis(project, target, cells_long, k_inplane_w_mk, max_field_steps, **hooks(1))
     one_way_fps = {f["ref"]: f for f in field["footprints"]}
     extra: dict[str, float] = {}
@@ -93,6 +133,7 @@ def coupled_transient_spatial_analysis(project: Project, target: str, cells_long
                       for e in keys), default=0.0)
         history.append({"iteration": it, "added_resistance_k_w": dict(extra), "resolved_resistance_k_w": dict(new),
                         "max_relative_change": change})
+        changes.append(change)
         if change < tol:
             converged = True  # the field was run on (within tol of) the resistances it resolves
             break
@@ -102,7 +143,9 @@ def coupled_transient_spatial_analysis(project: Project, target: str, cells_long
         field = transient_spatial_analysis(project, target, cells_long, k_inplane_w_mk, max_field_steps,
                                            extra_resistance=extra, **hooks(it + 1))
 
-    cur = run_transient(project, extra) if extra else base
+    # the last field round co-stepped the lumped transient with exactly these resistances (same network, settings
+    # and output interval as run_transient), so its solution is the corrected transient: no extra solve
+    cur = _transient_dict(project, lumped["result"]) if extra else base
     if cur.get("status") != "converged":
         raise SpatialError("the lumped transient did not converge with the coupled spreading resistances")
     pb, pc = _peaks(project, base), _peaks(project, cur)
