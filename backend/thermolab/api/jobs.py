@@ -1,8 +1,12 @@
 """In-process background jobs for long solves (transient spatial fields).
 
 A small thread pool runs the work; each job is addressed by id and belongs to one project. The work
-function receives a `progress(fraction, phase)` callback and a `should_cancel()` predicate to pass to the
-engine. A cancelled job raises engine.errors.Cancelled from inside the solver and stores nothing.
+function receives a `progress(fraction, phase, detail=None)` callback and a `should_cancel()` predicate to pass
+to the engine. `fraction` is the engine's expected fraction of the work done (not of simulated time); it can step
+back when the engine revises its estimate (two-way coupling: more rounds than expected), so the view carries it
+as `work_fraction` (for a time-left estimate) next to the monotone `progress` (for the bar). `detail` (two-way
+coupling: round, rounds_expected, round_fraction) is passed through. A cancelled job raises
+engine.errors.Cancelled from inside the solver and stores nothing.
 
 Jobs live in memory only: a server restart forgets them (the stored runs are unaffected). Finished jobs
 are kept for JOB_TTL_S so a client that polls late still sees the outcome.
@@ -28,7 +32,9 @@ class Job:
     id: str
     project_id: str
     status: str = "queued"  # queued | running | done | failed | cancelled
-    progress: float = 0.0
+    progress: float = 0.0  # monotone, for the bar
+    work_fraction: float = 0.0  # latest engine estimate, may step back
+    detail: dict | None = None
     phase: str = "Queued"
     error: str | None = None
     run: dict | None = None
@@ -41,7 +47,9 @@ class Job:
         end = self.finished if self.finished is not None else time.monotonic()
         return {
             "job_id": self.id, "project_id": self.project_id, "status": self.status,
-            "progress": round(self.progress, 4), "phase": self.phase,
+            "progress": round(self.progress, 4), "work_fraction": round(self.work_fraction, 4),
+            "round": (self.detail or {}).get("round"), "rounds_expected": (self.detail or {}).get("rounds_expected"),
+            "phase": self.phase,
             "elapsed_s": round(end - self.started, 2) if self.started is not None else 0.0,
             "cancel_requested": self.cancel.is_set(), "error": self.error,
             "run": self.run if self.status == "done" else None,
@@ -72,8 +80,11 @@ class JobRegistry:
             return
         job.status, job.phase, job.started = "running", "Building the model", time.monotonic()
 
-        def progress(fraction: float, phase: str) -> None:
-            job.progress = max(job.progress, min(1.0, max(0.0, float(fraction))))
+        def progress(fraction: float, phase: str, detail: dict | None = None) -> None:
+            f = min(1.0, max(0.0, float(fraction)))
+            job.work_fraction = f
+            job.progress = max(job.progress, f)
+            job.detail = detail
             job.phase = "Cancelling" if job.cancel.is_set() else phase
 
         try:
@@ -82,7 +93,7 @@ class JobRegistry:
                 raise Cancelled()
             job.phase = "Saving the run"
             job.run = store(result)
-            job.progress = 1.0
+            job.progress = job.work_fraction = 1.0
             self._finish(job, "done", "Done")
         except Cancelled:
             self._finish(job, "cancelled", "Cancelled; nothing was stored")

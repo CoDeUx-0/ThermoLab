@@ -75,6 +75,9 @@ export interface SpatialJobState {
   jobId: string
   status: SpatialJob['status']
   progress: number
+  workFraction: number
+  round: number | null
+  roundsExpected: number | null
   phase: string
   elapsedS: number
   cancelling: boolean
@@ -247,7 +250,8 @@ export const useWS = create<WorkspaceState>((set, get) => ({
       const started = await api.startSpatialJob(pid, req) // 404 / 409 / 422 arrive here, before any solving
       jobId = started.job_id
       if (get().project?.id !== pid) { abandonJob({ projectId: pid, jobId }); return }
-      set({ spatialJob: { projectId: pid, jobId, status: started.status, progress: 0, phase: 'Queued', elapsedS: 0, cancelling: false } })
+      set({ spatialJob: { projectId: pid, jobId, status: started.status, progress: 0, workFraction: 0,
+        round: null, roundsExpected: null, phase: 'Queued', elapsedS: 0, cancelling: false } })
       let failures = 0
       for (;;) {
         await sleep(POLL_MS)
@@ -271,8 +275,9 @@ export const useWS = create<WorkspaceState>((set, get) => ({
         if (job.status === 'failed') throw new Error(job.error ?? 'The field solve failed.')
         if (job.status === 'cancelled') { set({ spatialNotice: 'Solve cancelled. Nothing was stored.' }); return }
         const prev = get().spatialJob
-        set({ spatialJob: { projectId: pid, jobId, status: job.status, progress: job.progress, phase: job.phase,
-          elapsedS: job.elapsed_s, cancelling: job.cancel_requested || !!prev?.cancelling } })
+        set({ spatialJob: { projectId: pid, jobId, status: job.status, progress: job.progress,
+          workFraction: job.work_fraction ?? job.progress, round: job.round ?? null, roundsExpected: job.rounds_expected ?? null,
+          phase: job.phase, elapsedS: job.elapsed_s, cancelling: job.cancel_requested || !!prev?.cancelling } })
       }
     } catch (e) {
       if (mine()) set({ spatialError: e instanceof Error ? e.message : String(e) })

@@ -269,6 +269,7 @@ def test_transient_spatial_job_lifecycle(client):
     jid = start.json()["job_id"]
     j = _poll_job(client, pid, jid)
     assert j["status"] == "done" and j["progress"] == 1.0 and j["error"] is None and j["elapsed_s"] > 0
+    assert j["work_fraction"] == 1.0 and j["round"] is None and j["rounds_expected"] is None  # one-way: no rounds
     run = j["run"]
     assert run["type"] == "spatial" and run["base_run_id"] == tr["id"] and run["result"]["analysis"] == "transient"
     assert len(run["result"]["times_s"]) == 31
@@ -388,3 +389,31 @@ def test_transient_block_field_through_the_api(client):
         assert client.post(f"/api/projects/{pid}/spatial", json=b).status_code == 422
     plate = {"target": "component:pcb", "model": "plate", "analysis": "transient", "cells_long": 30, "heat_area_fraction": 0.5}
     assert client.post(f"/api/projects/{pid}/spatial", json=plate).status_code == 422
+
+
+def test_job_view_keeps_the_bar_monotone_and_reports_the_latest_work_fraction():
+    import threading
+    import time
+
+    from thermolab.api.jobs import JobRegistry
+    reg = JobRegistry(workers=1)
+    reported, release = threading.Event(), threading.Event()
+
+    def work(progress, should_cancel):
+        progress(0.5, "Coupling round 2: stepping", {"round": 2, "rounds_expected": 3, "round_fraction": 0.5})
+        progress(0.4, "Coupling round 2: stepping", {"round": 2, "rounds_expected": 4, "round_fraction": 0.6})
+        reported.set()
+        release.wait(5)
+        return {}
+
+    job = reg.submit("p1", work, lambda r: {"id": "run"})
+    assert reported.wait(5)
+    v = job.view()
+    assert v["progress"] == 0.5 and v["work_fraction"] == 0.4  # the estimate grew: the bar holds, the fraction steps back
+    assert (v["round"], v["rounds_expected"]) == (2, 4)
+    release.set()
+    for _ in range(100):
+        if job.status == "done":
+            break
+        time.sleep(0.02)
+    assert job.view()["work_fraction"] == 1.0 and job.view()["progress"] == 1.0

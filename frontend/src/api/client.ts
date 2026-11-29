@@ -11,12 +11,19 @@ export class ApiError extends Error {
   }
 }
 
-/** Background transient-field solve (POST /spatial/jobs). `progress` is the simulated-time fraction 0..1. */
+/** Background transient-field solve (POST /spatial/jobs). `progress` (0..1, never decreasing, for the bar) and
+ * `work_fraction` (the engine's latest estimate of the share of the work done: lumped and field steps weighted by
+ * their measured cost and, for two-way coupling, rounds done of rounds expected; it can step back when the engine
+ * expects more rounds) are shares of the computing work, not of simulated time. */
 export interface SpatialJob {
   job_id: string
   project_id: string
   status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
   progress: number
+  work_fraction: number
+  /** two-way coupling only: the current round and the rounds expected (an estimate, revised after each round) */
+  round: number | null
+  rounds_expected: number | null
   phase: string
   elapsed_s: number
   cancel_requested: boolean

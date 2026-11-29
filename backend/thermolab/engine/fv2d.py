@@ -249,7 +249,8 @@ class PlateStep:
     stored_w: float  # rate of change of stored energy over the step, sum C (T - T_old) / h
 
 
-def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray, h: float) -> PlateStep:
+def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray, h: float,
+               cache: dict | None = None) -> PlateStep:
     """One backward-Euler step of the transient plate equation
 
         rho c t dT/dt = div(k t grad T) - sum_j g_j (T - T_j) + q''
@@ -257,7 +258,12 @@ def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     with per-cell heat capacity `capacitance_j_k` (J/K, shape ny x nx) and step h (s):
     (A + C/h) T = b + C/h T_old, all boundary data taken at the end of the step. k(T) is evaluated at T_old
     (lagged one step, so each step is a single linear solve). The discrete energy balance
-    source - outflow = stored holds to round-off."""
+    source - outflow = stored holds to round-off.
+
+    With a `cache` dict (one per stepping sequence: same grid, mask and capacity), the step is solved for the
+    increment T - T_old by CG preconditioned with a kept sparse factor of an earlier step's matrix (_kept_factor_solve):
+    over a transient the matrix changes only through the boundary data, the step h and k(T), so the old factor is a
+    nearly exact preconditioner and one factorisation serves many steps."""
     errs = validate_problem(pp)
     if errs:
         raise ValueError("; ".join(errs))
@@ -272,10 +278,14 @@ def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     rhs = b + (C / h * To).ravel()
     # direct solve (energy balance to round-off); large grids: Jacobi-preconditioned CG warm-started from T_old
     # (symmetric positive definite, weighted by C/h), with the direct solve as the fallback
-    x, info = None, 1
-    if pp.nx * pp.ny > 20_000:
-        x, info = spla.cg(M, rhs, x0=To.ravel(), rtol=1e-12, atol=0.0, maxiter=4000, M=sp.diags(1.0 / M.diagonal()))
-    T = (x if info == 0 else spla.spsolve(M.tocsc(), rhs)).reshape(pp.ny, pp.nx)
+    if cache is not None:  # M is symmetric: its CSR arrays read as CSC are M itself (no conversion)
+        Mc = sp.csc_matrix((M.data, M.indices, M.indptr), shape=M.shape)
+        T = (To.ravel() + _kept_factor_solve(Mc, rhs - M @ To.ravel(), cache)).reshape(pp.ny, pp.nx)
+    else:
+        x, info = None, 1
+        if pp.nx * pp.ny > 20_000:
+            x, info = spla.cg(M, rhs, x0=To.ravel(), rtol=1e-12, atol=0.0, maxiter=4000, M=sp.diags(1.0 / M.diagonal()))
+        T = (x if info == 0 else spla.spsolve(M.tocsc(), rhs)).reshape(pp.ny, pp.nx)
     area = pp.lx * pp.ly / (pp.nx * pp.ny)
     load_heat = {ld.name: float(np.sum(ld.g * area * act * (T - ld.temperature_k))) for ld in pp.loads}
     edge_heat = {}
@@ -287,6 +297,54 @@ def step_plate(pp: PlateProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray,
     stored = float(np.sum(C * (T - To)) / h)
     return PlateStep(T=np.where(act, T, np.nan), load_heat_w=load_heat, edge_heat_w=edge_heat, hole_heat_w=hole,
                      source_w=q, stored_w=stored)
+
+
+KEPT_FACTOR_RTOL = 1e-13  # CG on the step increment: relative residual reached before the solution is accepted
+REFACTOR_ITERATIONS = 10  # refactor when CG preconditioned by the kept factor needs more iterations than this
+
+
+def _pcg(M: sp.csc_matrix, b: np.ndarray, prec, maxiter: int) -> tuple[np.ndarray | None, int]:
+    """Preconditioned conjugate gradients from x = 0 to ||b - M x|| <= KEPT_FACTOR_RTOL ||b||; (None, n) when it
+    does not get there in `maxiter` iterations. The true residual is checked before a solution is accepted."""
+    x = np.zeros_like(b)
+    bn = float(np.linalg.norm(b))
+    if bn == 0.0:
+        return x, 0
+    tol = KEPT_FACTOR_RTOL * bn
+    r = b.copy()
+    z = prec(r)
+    p = z.copy()
+    rz = float(r @ z)
+    for k in range(1, maxiter + 1):
+        q = M @ p
+        a = rz / float(p @ q)
+        x += a * p
+        r -= a * q
+        if np.linalg.norm(r) <= tol:
+            return (x, k) if np.linalg.norm(b - M @ x) <= 10 * tol else (None, k)
+        z = prec(r)
+        rz, rz_old = float(r @ z), rz
+        p = z + (rz / rz_old) * p
+    return None, maxiter
+
+
+def _kept_factor_solve(M: sp.csc_matrix, b: np.ndarray, cache: dict) -> np.ndarray:
+    """Solve M x = b (M symmetric positive definite) by CG preconditioned with the sparse factor kept in `cache`;
+    when that needs more than REFACTOR_ITERATIONS iterations (or no factor is kept yet, or the sparsity pattern
+    changed), M itself is factored, kept, and used directly. Counts: cache["factorizations"], cache["cg_iterations"]."""
+    lu, pat = cache.get("lu"), (M.shape, M.nnz)
+    if lu is not None and cache.get("pattern") == pat:
+        x, k = _pcg(M, b, lu.solve, REFACTOR_ITERATIONS)
+        cache["cg_iterations"] = cache.get("cg_iterations", 0) + k
+        if x is not None:
+            return x
+    lu = spla.splu(M, permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
+    cache.update(lu=lu, pattern=pat, factorizations=cache.get("factorizations", 0) + 1)
+    x = lu.solve(b)
+    if not np.all(np.isfinite(x)):  # pivot-free factor failed: fall back to the pivoting direct solve
+        cache.pop("lu")
+        x = spla.spsolve(M, b)
+    return x
 
 
 def wall_faces(active: np.ndarray) -> tuple[int, int]:

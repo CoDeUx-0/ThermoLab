@@ -150,3 +150,29 @@ def test_transient_rejects_invalid_settings():
     net = _net([("n", 1.0, 10.0)], [("n", "amb", 1.0)])
     with pytest.raises(ModelError):
         solve_transient(net, TransientSettings(duration_s=10.0, time_step_s=0.0, initial_temperature_k=T_AMB))
+
+
+def test_nonlinear_transient_predictor_converges_to_the_same_steps():
+    """The first Picard iterate of each step is extrapolated from the last two steps: the accepted temperatures are
+    the same backward-Euler fixed point (checked against a run converged far tighter) at fewer evaluations."""
+    eps, A, Q = 0.9, 0.05, 20.0
+    calls = [0]
+
+    def rad(Ta, Tb, t):
+        calls[0] += 1
+        return radiation_conductance(eps, A, Ta, Tb), {}
+
+    def run(tol):
+        net = ThermalNetwork()
+        net.add_node(Node("sur", "Surroundings", "boundary", fixed_temperature_k=300.0))
+        net.add_node(Node("p", "Plate", "component", heat_w=Q, capacitance_j_k=400.0))
+        net.add_conductor(Conductor("r", "p", "sur", "radiation", "rad", rad, nonlinear=True))
+        calls[0] = 0
+        res = solve_transient(net, TransientSettings(duration_s=3000.0, time_step_s=5.0, initial_temperature_k=300.0,
+                                                     tolerance_k=tol, max_iterations=60))
+        return np.array(res.temperatures_k["p"]), calls[0]
+
+    T, n = run(1e-5)
+    T_ref, _ = run(1e-11)
+    assert np.max(np.abs(T - T_ref)) < 1e-5
+    assert n <= 2.1 * 600  # two evaluations per step here (about three without the predictor: 1792)

@@ -100,6 +100,22 @@ def field_step_ends(nsteps: int, m: int, starts: list[int], ramp: float | None =
     return ends
 
 
+def work_fraction(lumped_done: int, lumped_total: int, field_done: int, field_total: int,
+                  lumped_s: float, field_s: float) -> float:
+    """Expected fraction of a co-stepped run's work done: steps done over steps done + left, lumped and field steps
+    each weighted by its mean cost so far (seconds per step; a field step not yet timed counts as a lumped step).
+    Falls back to the lumped-step fraction before anything is timed."""
+    if lumped_done <= 0 or lumped_total <= 0:
+        return 0.0
+    cl = lumped_s / lumped_done
+    cf = field_s / field_done if field_done > 0 else cl
+    done = lumped_s + field_s
+    rest = max(0, lumped_total - lumped_done) * cl + max(0, field_total - field_done) * cf
+    if not done + rest > 0:
+        return min(1.0, lumped_done / lumped_total)
+    return min(1.0, done / (done + rest))
+
+
 def field_pair_ends(ends: list[int], starts: list[int]) -> list[int]:
     """Ends of the comparison run: consecutive field steps merged in pairs, the pairing restarting at each event
     start; a step left unpaired before an event (or at the end) is kept as is."""
@@ -137,13 +153,20 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                                k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS,
                                extra_resistance: dict[str, float] | None = None, adaptive: bool = True, *,
                                progress: Callable[[float, str], None] | None = None,
-                               should_cancel: Callable[[], bool] | None = None) -> dict:
+                               should_cancel: Callable[[], bool] | None = None,
+                               lumped_out: dict | None = None) -> dict:
     """`extra_resistance` (K/W per conductor id) is put in series with those lumped connections before the lumped
     network is solved (two-way coupling, engine.spatial_coupled); None gives the plain one-way field.
     `adaptive=False` gives uniform field steps (no refinement after schedule events).
-    `progress(fraction, phase)` is called after every lumped step with the simulated-time fraction (0..1);
+    `progress(fraction, phase)` is called after every lumped step with the expected fraction of the work done
+    (work_fraction: lumped and field steps done and left, each weighted by its measured mean cost; the field steps
+    are known in advance, field_step_ends, and cluster after schedule events, so this is steadier than the
+    simulated-time fraction);
     `should_cancel()` is polled at the same point and, when it returns True, the solve stops by raising
-    errors.Cancelled (nothing is returned or stored)."""
+    errors.Cancelled (nothing is returned or stored).
+    `lumped_out`, when given, receives the co-stepped lumped solution under "result" (engine.solver.TransientResult,
+    recorded at the same output interval as runner.run_transient, so its series are those of a plain transient run
+    with the same extra resistances; the two-way coupling reads its corrected peaks from it instead of re-solving)."""
     t_start = time.perf_counter()
     if k_inplane_w_mk is not None and not k_inplane_w_mk > 0:
         raise SpatialError("in-plane conductivity must be positive")
@@ -183,7 +206,9 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
         starts = []
     end_set, pair_ends = set(ends), set(field_pair_ends(ends, starts))
 
-    st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "n": 0, "t_last": 0.0, "t_half": 0.0}
+    st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "n": 0, "t_last": 0.0, "t_half": 0.0,
+                "t_field": 0.0, "t0": time.perf_counter()}
+    factors: dict = {"fine": {}, "coarse": {}, "half": {}}  # kept sparse factors, one per stepping sequence (fv2d)
     rec: dict = {"t": [], "lumped": [], "fields": [], "max": [], "mean": [], "min": [], "fp_mean": [], "fp_max": [],
                  "balance": [], "grid": [], "dt": [], "power": [], "coupling": [], "fp_q": [], "h": [], "h_half": [],
                  "dt_t": []}
@@ -192,8 +217,17 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
     def on_step(t: float, h: float, T: dict, G: list) -> None:
         if should_cancel is not None and should_cancel():
             raise Cancelled()
+        t0 = time.perf_counter()
         if progress is not None:
-            progress(min(1.0, t / tc.duration_s), "Stepping the lumped model and the field")
+            progress(work_fraction(st["n"] + (h > 0), nsteps, st["k"], len(ends),
+                                   t0 - st["t0"] - st["t_field"], st["t_field"]),
+                     "Stepping the lumped model and the field")
+        try:
+            field_step(t, h, T, G)
+        finally:
+            st["t_field"] += time.perf_counter() - t0
+
+    def field_step(t: float, h: float, T: dict, G: list) -> None:
         if h > 0:
             st["n"] += 1
         step = st["n"]
@@ -210,9 +244,9 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
         if h > 0:
             dt = t - st["t_last"]
             try:
-                s = fv2d.step_plate(pp, st["fine"], caps(pp), dt)
+                s = fv2d.step_plate(pp, st["fine"], caps(pp), dt, factors["fine"])
                 pc = _coarse(pp)
-                sc = fv2d.step_plate(pc, st["coarse"], caps(pc), dt)
+                sc = fv2d.step_plate(pc, st["coarse"], caps(pc), dt, factors["coarse"])
             except ValueError as exc:
                 raise SpatialError(f"{name} at t = {t:g} s: {exc}") from exc
             st["fine"], st["coarse"], st["t_last"] = s.T, sc.T, t
@@ -226,7 +260,7 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
             rec["grid"].append(float(np.nanmax(diff)) if np.isfinite(diff).any() else 0.0)
             if step in pair_ends or last:  # comparison run (field steps merged in pairs), compared at common times
                 rec["h_half"].append(t - st["t_half"])
-                sh = fv2d.step_plate(pp, st["half"], caps(pp), t - st["t_half"])
+                sh = fv2d.step_plate(pp, st["half"], caps(pp), t - st["t_half"], factors["half"])
                 st["half"], st["t_half"] = sh.T, t
                 rec["dt"].append(float(np.nanmax(np.abs(sh.T - s.T))))
                 rec["dt_t"].append(t)
@@ -247,7 +281,11 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
     try:
         res = solve_transient(net, TransientSettings(
             duration_s=tc.duration_s, time_step_s=tc.time_step_s, initial_temperature_k=T_init,
-            tolerance_k=1e-5, max_iterations=60, output_every=nsteps), on_step=on_step)
+            tolerance_k=1e-5, max_iterations=60,
+            output_every=nsteps if lumped_out is None else max(1, int(math.ceil((tc.duration_s / tc.time_step_s) / 600)))),
+            on_step=on_step)
+        if lumped_out is not None:
+            lumped_out["result"] = res
     except (ModelError, SolverError) as exc:
         raise SpatialError(exc.message) from exc
 
