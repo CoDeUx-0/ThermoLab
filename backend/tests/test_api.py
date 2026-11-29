@@ -208,7 +208,16 @@ def test_transient_spatial_run_requires_current_transient_run(client):
     assert len(r["times_s"]) == r["time"]["field_steps"] + 1 == 31
     assert len(r["frames"][0]["temperature_k"]) == r["cells"][1]
     assert r["summary"]["analysis"] == "transient"
-    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"}).status_code == 422
+    tw = client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"})
+    assert tw.status_code == 201
+    c = tw.json()["result"]["coupling"]
+    assert c["mode"] == "two_way" and tw.json()["result"]["summary"]["coupling"] == "two_way"
+    assert c["components"] and {"network_peak_k", "coupled_peak_k", "coupled_peak_time_s", "status"} <= set(c["components"][0])
+    hs = client.post(f"/api/projects/{pid}/spatial", json={**body, "target": "heatsink:hs_cpu"})
+    assert hs.status_code == 201 and hs.json()["result"]["target"] == "heatsink:hs_cpu"
+    bad = client.post(f"/api/projects/{pid}/spatial", json={**body, "target": "heatsink:hs_cpu", "coupling": "two_way"})
+    assert bad.status_code == 422 and "heat-sink base" in bad.json()["detail"]
+    assert client.post(f"/api/projects/{pid}/spatial", json={**body, "model": "block"}).status_code == 422
     assert client.post(f"/api/projects/{pid}/spatial", json={**body, "target": "component:q1"}).status_code == 422
     assert client.post(f"/api/projects/{pid}/spatial", json={**body, "field_steps": 10}).status_code == 422
     doc = client.get(f"/api/projects/{pid}").json()

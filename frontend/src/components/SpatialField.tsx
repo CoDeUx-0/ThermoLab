@@ -4,7 +4,7 @@ import { fieldDataUrl, isolines } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
 import { C0, U, degC, fmt, fmtSig } from '../lib/units'
 import { useStale, useWS } from '../store/workspace'
-import { transientFootprints, transientStats, type CouplingMode, type HeatInput, type LayerSpec, type SpatialModel, type SpatialResult, type SpatialSlice, type SpatialTarget } from '../types/results'
+import { transientCoupling, transientFootprints, transientStats, type CouplingMode, type TransientCoupling, type HeatInput, type LayerSpec, type SpatialModel, type SpatialResult, type SpatialSlice, type SpatialTarget } from '../types/results'
 import { ChartFrame, LineChart, useWidth } from './charts'
 import { Button, Icon, IconButton, NumberField, Segmented, Select, Spinner, StatusChip, TextField, Toggle } from './ui'
 
@@ -109,7 +109,7 @@ export function SpatialPanel() {
   const f = spatial?.result.status === 'converged' ? spatial.result : null
   const tgt0 = targets?.find((t) => t.ref === target)
   const tgt = tgt0 && { ...tgt0, model: tgt0.model ?? 'plate', models: tgt0.models ?? [tgt0.model ?? 'plate'] }
-  const canTransient = tgt?.kind === 'component' && tgt.models.includes('plate')
+  const canTransient = !!tgt?.models.includes('plate') // boards, plates and heat-sink bases
   const analysis: Analysis = canTransient ? analysisPick : 'steady'
   const isT = analysis === 'transient'
   const steadyOk = steady?.result.status === 'converged'
@@ -137,7 +137,7 @@ export function SpatialPanel() {
   const layerError = stackDepth !== null && stackTotal > stackDepth * (1 + 1e-9)
     ? `The layers add up to ${fmt(stackTotal * 1e3, 3)} mm, more than the part's ${fmt(stackDepth * 1e3, 3)} mm from the ${hi} face.` : null
   const missingInput = needsHeatInput && hi === null ? `Choose where the heat of ${comp!.name} enters its body.` : layerError
-  const canCouple = tgt?.kind === 'component' && model === 'plate' && !isT
+  const canCouple = tgt?.kind === 'component' && model === 'plate'
   const mode: CouplingMode = canCouple ? coupling : 'one_way'
   const pickTarget = (ref: string) => { setTarget(ref); setModelPick(null); setHeatInput(''); setLayers([]); setAreaFrac(1) }
   const controls = (
@@ -157,8 +157,8 @@ export function SpatialPanel() {
           {canCouple ? (
             <Segmented ariaLabel="Coupling with the network model" size="sm" value={coupling} onChange={setCoupling}
               options={[{ value: 'one_way', label: 'One-way', title: 'Field only; the network results are not changed' },
-                { value: 'two_way', label: 'Two-way', title: 'Feed the resolved spreading back into the network and iterate' }]} />
-          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={isT ? 'Two-way coupling applies to steady fields' : model === 'block' ? 'Two-way coupling is available for the 2D plate model' : 'A heat-sink base already carries a spreading resistance in the network'}>One-way only</div>}
+                { value: 'two_way', label: 'Two-way', title: isT ? 'Feed the resolved spreading back into the transient network and iterate (several transient solves)' : 'Feed the resolved spreading back into the network and iterate' }]} />
+          ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={model === 'block' ? 'Two-way coupling is available for the 2D plate model' : 'A heat-sink base already carries a spreading resistance in the network'}>One-way only</div>}
         </div>
       </div>
       {tgt && (tgt.models.length > 1 || model === 'block' || canTransient) && (
@@ -201,14 +201,14 @@ export function SpatialPanel() {
           placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
           onCommit={setKOverride} disabled={busy} />
         <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !!missingInput || !target || busy}
-          title={blockReason ?? missingInput ?? (isT ? 'Solve the 2D field over the transient run (one solve per time step; several seconds)' : `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`)}
+          title={blockReason ?? missingInput ?? (isT ? (mode === 'two_way' ? 'Solve the 2D field over the transient run and iterate the coupling (a few field runs; tens of seconds)' : 'Solve the 2D field over the transient run (one solve per time step; several seconds)') : `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`)}
           onClick={() => runSpatial(isT
-            ? { target, cells_long: Number(gridT), k_inplane_w_mk: kOverride, coupling: 'one_way', model: 'plate', analysis: 'transient', field_steps: Number(stepsT) }
+            ? { target, cells_long: Number(gridT), k_inplane_w_mk: kOverride, coupling: mode, model: 'plate', analysis: 'transient', field_steps: Number(stepsT) }
             : model === 'block'
             ? { target, cells_long: 400, max_cells: Number(grid3), k_inplane_w_mk: kOverride, coupling: 'one_way', model, heat_input: hi,
                 layers: useLayers.map(({ key: _k, ...l }) => l), heat_area_fraction: faceInput ? areaFrac : 1 }
             : { target, cells_long: Number(grid), k_inplane_w_mk: kOverride, coupling: mode, model })}>
-          {isT ? 'Solve over time' : mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
+          {isT ? (mode === 'two_way' ? 'Solve coupled over time' : 'Solve over time') : mode === 'two_way' ? 'Solve coupled' : 'Solve field'}
         </Button>
       </div>
     </div>
@@ -228,7 +228,9 @@ export function SpatialPanel() {
           <p className="text-[11px] leading-snug text-fg-subtle">Boards: in-plane k is set by copper (roughly 15–60 W/m·K for multilayer boards with planes); leave empty to use the material value.</p>
         )}
         {mode === 'two_way' && (
-          <p className="text-[11px] leading-snug text-fg-subtle">Two-way adds the resolved spreading resistance under each heat-feeding part to its connection and re-solves the network until the heat flows settle (typically 3–5 rounds). The stored steady run is not changed.</p>
+          <p className="text-[11px] leading-snug text-fg-subtle">{isT
+            ? 'Two-way adds each heat-feeding part\u2019s effective spreading resistance (the best fit of its footprint rise over the run) to its connection and re-runs the transient network and field until the resistances settle within 1 % (typically 2–4 rounds). The stored transient run is not changed.'
+            : 'Two-way adds the resolved spreading resistance under each heat-feeding part to its connection and re-solves the network until the heat flows settle (typically 3–5 rounds). The stored steady run is not changed.'}</p>
         )}
         {targetsError && <p className="text-xs text-danger" role="alert">{targetsError}</p>}
         {needsHeatInput && (
@@ -246,10 +248,10 @@ export function SpatialPanel() {
           </div>
         )}
         {error && <p className="rounded-xs border border-danger/40 px-2.5 py-1.5 text-xs text-danger" role="alert">{error}</p>}
-        {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? 'Solving the field at every time step…' : 'Solving the field…'}</div>}
+        {busy && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? (mode === 'two_way' ? 'Solving the field at every time step and iterating the coupling…' : 'Solving the field at every time step…') : 'Solving the field…'}</div>}
         {!f && !busy && !error && !blockReason && (
           <p className="text-xs text-fg-muted">{isT
-            ? 'Solves the 2D field of the board over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.'
+            ? 'Solves the 2D field of the part over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.'
             : 'Solves steady conduction inside the part on a finite-volume grid (2D for thin plates, 3D for thick parts), using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots, gradients and the spreading resistance the lumped model leaves out.'}</p>
         )}
         {f && (
@@ -266,7 +268,10 @@ export function SpatialPanel() {
                 <span className="ml-auto"><Toggle label="Show on canvas" checked={fieldOverlay} onChange={setFieldOverlay} disabled={fieldStale} /></span>
               )}
             </div>
-            {f.analysis === 'transient' ? <TransientView f={f} /> : <>
+            {f.analysis === 'transient' ? <>
+              <TransientView f={f} />
+              {transientCoupling(f) && <CoupledPeaks f={f} c={transientCoupling(f)!} />}
+            </> : <>
               {f.model === 'block' && f.slices ? <BlockViews f={f} /> : <FieldMap f={f} />}
               {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
               <FieldStats f={f} />
@@ -318,6 +323,43 @@ function CoupledTemps({ f }: { f: SpatialResult }) {
       {(c.edges ?? []).length > 0 && (
         <p className="mt-1.5 text-[11px] text-fg-muted">
           {(c.edges ?? []).map((e) => `${e.label}: +${fmtSig(e.added_resistance_k_w, 3)} K/W, ${fmt(e.lumped_heat_w, 2)} → ${fmt(e.coupled_heat_w, 2)} W`).join(' · ')}
+        </p>
+      )}
+    </section>
+  )
+}
+
+function CoupledPeaks({ f, c }: { f: SpatialResult; c: TransientCoupling }) {
+  const select = useWS((s) => s.select)
+  const tu = timeUnit(f.time?.duration_s ?? 1)
+  const tfmt = (t: number) => `${fmt(t / tu.k, tu.digits)} ${tu.unit}`
+  const comps = c.components.filter((x) => Math.abs(x.delta_k) >= 0.05)
+  return (
+    <section className="mt-3 rounded-xs border border-line bg-panel-2 p-2.5" aria-label="Corrected peak temperatures from two-way coupling">
+      <div className="mb-1.5 flex flex-wrap items-baseline gap-x-2 text-xs">
+        <span className="font-medium text-fg">Corrected peaks</span>
+        <span className={c.converged ? 'text-fg-muted' : 'text-warn'}>{c.converged ? `two-way coupling converged in ${c.iterations} rounds` : `did not converge in ${c.iterations} rounds`}</span>
+        <span className="text-fg-subtle">transient network re-run with the resolved spreading; the stored transient run is unchanged</span>
+      </div>
+      <table className="w-full text-xs tabular-nums">
+        <thead className="text-fg-muted"><tr>{['Component', 'Network peak', 'Coupled peak', 'Δ', 'at time', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+        <tbody>
+          {comps.map((x) => (
+            <tr key={x.id} className="hover:bg-panel">
+              <td className="border-b border-line px-2 py-1"><button className="rounded-xs text-left text-fg hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={() => select({ type: 'component', id: x.id })}>{x.name}</button><span className="ml-1 text-fg-subtle">{x.basis}</span></td>
+              <td className="border-b border-line px-2 py-1 text-right" title={`at ${tfmt(x.network_peak_time_s)}`}>{degC(x.network_peak_k)} °C</td>
+              <td className="border-b border-line px-2 py-1 text-right font-medium text-fg">{degC(x.coupled_peak_k)} °C</td>
+              <td className={`border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
+              <td className="border-b border-line px-2 py-1 text-right">{tfmt(x.coupled_peak_time_s)}</td>
+              <td className="border-b border-line px-2 py-1 text-right"><span className="inline-flex justify-end"><StatusChip status={x.status} /></span></td>
+            </tr>
+          ))}
+          {!comps.length && <tr><td colSpan={6} className="px-2 py-1 text-fg-muted">No component peak changes by more than 0.05 K.</td></tr>}
+        </tbody>
+      </table>
+      {c.edges.length > 0 && (
+        <p className="mt-1.5 text-[11px] text-fg-muted">
+          {c.edges.map((e) => `${e.label}: +${fmtSig(e.added_resistance_k_w, 3)} K/W` + (e.one_way_peak_heat_w != null && e.coupled_peak_heat_w != null ? `, peak heat ${fmt(e.one_way_peak_heat_w, 2)} → ${fmt(e.coupled_peak_heat_w, 2)} W` : '')).join(' · ')}
         </p>
       )}
     </section>

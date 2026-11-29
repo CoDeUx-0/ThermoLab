@@ -1,7 +1,7 @@
 """Transient 2D field of a board or plate, co-stepped with the lumped transient solution.
 
 The lumped transient run gives one temperature history per part. This module resolves the in-plane
-field of one planar component over time:
+field of one planar part (board, plate or heat-sink base) over time:
 
     rho c t dT/dt = div(k t grad T) - sum_j g_j(t) (T - T_j(t)) + q''(t)
 
@@ -34,61 +34,48 @@ from . import fv2d, outline
 from .enclosure import ValidationFailed, build
 from .errors import ModelError, SolverError
 from .solver import TransientSettings, solve_transient
-from .spatial import C0, EDGE_NAME, SpatialError, _coarse, _component_problem, _grid, spatial_targets
+from .spatial import (C0, EDGE_NAME, SpatialError, _coarse, _component_problem, _grid, _sink_problem,
+                      spatial_targets)
 
 MAX_FIELD_STEPS = 300
 MAX_FRAMES = 41
 
 
 def transient_spatial_analysis(project: Project, target: str, cells_long: int = 60,
-                               k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS) -> dict:
+                               k_inplane_w_mk: float | None = None, max_field_steps: int = MAX_FIELD_STEPS,
+                               extra_resistance: dict[str, float] | None = None) -> dict:
+    """`extra_resistance` (K/W per conductor id) is put in series with those lumped connections before the lumped
+    network is solved (two-way coupling, engine.spatial_coupled); None gives the plain one-way field."""
     t_start = time.perf_counter()
     if k_inplane_w_mk is not None and not k_inplane_w_mk > 0:
         raise SpatialError("in-plane conductivity must be positive")
     tg = next((t for t in spatial_targets(project) if t["ref"] == target), None)
     if tg is None:
         raise SpatialError(f"unknown spatial target '{target}'")
-    kind, _, cid = target.partition(":")
-    if kind != "component" or "plate" not in tg["models"]:
-        raise SpatialError(f"{tg['name']}: transient fields are available for boards and plates (2D model) only")
-    P = next(c for c in project.components if c.id == cid)
-    node = f"component:{cid}"
+    if "plate" not in tg["models"]:
+        raise SpatialError(f"{tg['name']}: transient fields use the 2D plate model (boards, plates and heat-sink "
+                           "bases); this part is modelled as a 3D block only")
     tc = project.transient
     try:
         built = build(project, transient=tc)
+        if extra_resistance:
+            from .runner import _add_series_resistance  # local import: runner does not import this module
+            _add_series_resistance(built, extra_resistance)
     except ValidationFailed as exc:
         raise SpatialError("the model does not validate: " + "; ".join(i.message for i in exc.issues)) from exc
     except ModelError as exc:
         raise SpatialError(exc.message) from exc
     net = built.network
-    if node not in net.nodes:
-        raise SpatialError(f"{P.name}: no lumped node for this component")
-    cap_total = net.nodes[node].capacitance_j_k
-    if not cap_total > 0:
-        raise SpatialError(f"{P.name}: the lumped node has no heat capacity, so it has no transient")
-    labels = {nid: n.label for nid, n in net.nodes.items()}
+    tp = _plate_target(project, net, target, tg, cells_long, k_inplane_w_mk)
+    node, name, cap_total, power_at, problem, caps = (tp["node"], tp["name"], tp["cap_total"], tp["power_at"],
+                                                      tp["problem"], tp["caps"])
     T_init = tc.initial_temperature_k if tc.initial_temperature_k is not None else project.environment.ambient_temperature_k
     nsteps = int(math.ceil(tc.duration_s / tc.time_step_s - 1e-9))
     m = max(1, int(math.ceil(nsteps / max_field_steps)))
-    nx, ny = _grid(P.size_m.x, P.size_m.y, cells_long)
-    solid = outline.solid_fraction(P, nx, ny) if P.cutouts else None
-
-    def power_at(t: float) -> float:
-        return sum(net.nodes[n].heat_at(t) for n in (node, f"junction:{cid}") if n in net.nodes)
-
-    def problem(t: float, T: dict, G: list):
-        edges = [{"id": c.id, "a": c.a, "b": c.b, "label": c.label, "conductance_w_k": g,
-                  "heat_flow_w": g * (T[c.a] - T[c.b]), "calc": calc} for c, (g, calc) in zip(net.conductors, G)]
-        return _component_problem(project, {"edges": edges}, T, labels, cid, cells_long, k_inplane_w_mk,
-                                  power_w=power_at(t), solid=solid)
-
-    def caps(pp: fv2d.PlateProblem) -> np.ndarray:
-        act = np.ones((pp.ny, pp.nx), bool) if pp.active is None else pp.active
-        return cap_total * act / act.sum()
 
     st: dict = {"fine": None, "coarse": None, "half": None, "k": 0, "t_last": 0.0, "t_half": 0.0}
     rec: dict = {"t": [], "lumped": [], "fields": [], "max": [], "mean": [], "min": [], "fp_mean": [], "fp_max": [],
-                 "balance": [], "grid": [], "dt": [], "power": [], "coupling": []}
+                 "balance": [], "grid": [], "dt": [], "power": [], "coupling": [], "fp_q": []}
     meta: dict = {}
 
     def on_step(t: float, h: float, T: dict, G: list) -> None:
@@ -110,7 +97,7 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                 pc = _coarse(pp)
                 sc = fv2d.step_plate(pc, st["coarse"], caps(pc), dt)
             except ValueError as exc:
-                raise SpatialError(f"{P.name} at t = {t:g} s: {exc}") from exc
+                raise SpatialError(f"{name} at t = {t:g} s: {exc}") from exc
             st["fine"], st["coarse"], st["t_last"] = s.T, sc.T, t
             st["k"] += 1
             out = sum(s.load_heat_w.values()) + sum(s.edge_heat_w.values()) + s.hole_heat_w
@@ -126,6 +113,7 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                     rec["dt"].append(float(np.nanmax(np.abs(sh.T - s.T))))
         F = st["fine"]
         rec["coupling"].append({f["ref"]: f["coupling"] for f in fps})  # can change sign over a run
+        rec["fp_q"].append({f["ref"]: f["lumped_heat_in_w"] for f in fps})  # lumped heat into the plate
         rec["t"].append(t)
         rec["lumped"].append(T[node])
         rec["power"].append(power_at(t))
@@ -173,7 +161,7 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                         + (f"the field steps every {m} lumped steps ({m * tc.time_step_s:g} s); allow more field time "
                            "steps or shorten the run." if m > 1 else "reduce the transient time step."))
     if abs(dev[idev]) > max(0.5, 0.05 * float(mx.max() - np.min(rec["min"]))):
-        notes.append(f"The plate mean departs from the lumped {P.name} temperature by up to {dev[idev]:+.1f} K "
+        notes.append(f"The plate mean departs from the lumped {name} temperature by up to {dev[idev]:+.1f} K "
                      f"(at t = {times[idev]:g} s): heat input and surface exchange are not uniform over the plate.")
     t = pp.thickness
     if t / max(pp.lx, pp.ly) > 0.1:
@@ -191,14 +179,15 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                        "peak_max_k": float(fp_max[k, i]), "peak_time_s": float(times[k]),
                        "peak_mean_k": float(fp_mean[:, i].max()), "final_mean_k": float(fp_mean[-1, i]),
                        "mean_k": [round(float(v), 4) for v in fp_mean[:, i]],
+                       "edge_id": f.get("edge_id"),
+                       **_spreading(f["ref"], fp_mean[:, i], rec["mean"], rec["fp_q"], times),
                        "rect_m": [origin[0] + x0, origin[1] + y0, origin[0] + x1, origin[1] + y1]})
     assumptions = list(meta["assumptions"]) + [
         "Transient: boundary conditions follow the lumped transient solution step by step (the lumped network is "
         "re-solved with the project's transient settings); conductances, fluid and neighbour temperatures and the "
         "part's own power are those of the lumped model at the end of each step. Parts feeding heat into the plate "
         "impose their lumped heat flow at that time.",
-        f"Heat capacity ρ·c_p·t per unit area, scaled so the plate total equals the lumped capacitance "
-        f"({cap_total:.4g} J/K). Initial temperature uniform at {T_init - C0:.1f} °C.",
+        tp["capacity_note"] + f" Initial temperature uniform at {T_init - C0:.1f} °C.",
         "Backward Euler, first order in time; one linear solve per step (k(T), if any, evaluated at the previous "
         "step).",
     ]
@@ -207,10 +196,10 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
                            "at the end of each field step.")
     return {
         "type": "spatial", "model": "plate", "analysis": "transient", "status": "converged",
-        "target": node, "name": P.name,
+        "target": node, "name": name,
         "method": "Cell-centred finite volume (5-point stencil, harmonic-mean face k), backward Euler co-stepped "
                   "with the lumped transient; sparse direct solve per step",
-        "plane_axes": ["x", "y"], "origin_m": [float(origin[0]), float(origin[1])],
+        "plane_axes": list(tp["axes"]()), "origin_m": [float(origin[0]), float(origin[1])],
         "size_m": [pp.lx, pp.ly], "thickness_m": t, "cells": [pp.nx, pp.ny],
         "x_m": ((np.arange(pp.nx) + 0.5) * dx).tolist(), "y_m": ((np.arange(pp.ny) + 0.5) * dy).tolist(),
         "removed_cells": int((~act).sum()),
@@ -239,3 +228,95 @@ def transient_spatial_analysis(project: Project, target: str, cells_long: int = 
         "elapsed_s": time.perf_counter() - t_start,
         "assumptions": assumptions, "warnings": warnings, "notes": notes,
     }
+
+
+def _lumped_edges(net, T: dict, G: list) -> list[dict]:
+    """Steady-shaped edge list of a lumped state (what the plate-problem builders read)."""
+    return [{"id": c.id, "a": c.a, "b": c.b, "label": c.label, "conductance_w_k": g,
+             "heat_flow_w": g * (T[c.a] - T[c.b]), "calc": calc} for c, (g, calc) in zip(net.conductors, G)]
+
+
+def _plate_target(project: Project, net, target: str, tg: dict, cells_long: int, k_inplane_w_mk) -> dict:
+    """Per-target pieces of the transient plate model: the plate problem at a lumped state (same 6-tuple for every
+    target), the per-cell heat capacity (total = lumped node capacitance, so k -> infinity reproduces the lumped
+    history) and the part's own power."""
+    kind, _, ref = target.partition(":")
+    node = target
+    labels = {nid: n.label for nid, n in net.nodes.items()}
+    if node not in net.nodes:
+        raise SpatialError(f"{tg['name']}: no lumped node for this part")
+    cap_total = net.nodes[node].capacitance_j_k
+    if not cap_total > 0:
+        raise SpatialError(f"{tg['name']}: the lumped node has no heat capacity, so it has no transient")
+
+    if kind == "component":
+        P = next(c for c in project.components if c.id == ref)
+        nx, ny = _grid(P.size_m.x, P.size_m.y, cells_long)
+        solid = outline.solid_fraction(P, nx, ny) if P.cutouts else None
+
+        def power_at(t: float) -> float:
+            return sum(net.nodes[n].heat_at(t) for n in (node, f"junction:{ref}") if n in net.nodes)
+
+        def problem(t: float, T: dict, G: list):
+            return _component_problem(project, {"edges": _lumped_edges(net, T, G)}, T, labels, ref, cells_long,
+                                      k_inplane_w_mk, power_w=power_at(t), solid=solid)
+
+        def caps(pp: fv2d.PlateProblem) -> np.ndarray:
+            act = np.ones((pp.ny, pp.nx), bool) if pp.active is None else pp.active
+            return cap_total * act / act.sum()
+
+        note = (f"Heat capacity ρ·c_p·t per unit area, scaled so the plate total equals the lumped capacitance "
+                f"({cap_total:.4g} J/K).")
+        return {"node": node, "name": P.name, "axes": lambda: ("x", "y"), "cap_total": cap_total, "power_at": power_at,
+                "problem": problem, "caps": caps, "capacity_note": note}
+
+    if kind == "heatsink":
+        from .enclosure import fin_array
+        hs = next(h for h in project.heat_sinks if h.id == ref)
+        fa = fin_array(hs)
+        base_share = min(1.0, fa.footprint_m2 * fa.base_thickness_m / fa.solid_volume_m3)
+        box: dict = {}
+
+        def power_at(t: float) -> float:
+            return net.nodes[node].heat_at(t)
+
+        def problem(t: float, T: dict, G: list):
+            pp, fps, nd, nm, axes, origin, assumptions = _sink_problem(
+                project, {"edges": _lumped_edges(net, T, G)}, T, labels, ref, cells_long, k_inplane_w_mk)
+            box["axes"] = axes
+            return pp, fps, nd, nm, origin, assumptions
+
+        def caps(pp: fv2d.PlateProblem) -> np.ndarray:
+            # base: uniform rho c t per unit area. Fins: their share of the lumped capacitance spread in proportion to
+            # the fin-side conductance field (the first load), i.e. fin metal is stored where the fins exchange heat.
+            n = pp.nx * pp.ny
+            g = pp.loads[0].g
+            w = g / g.sum() if g.sum() > 0 else np.full((pp.ny, pp.nx), 1.0 / n)
+            return cap_total * (base_share / n + (1.0 - base_share) * w)
+
+        note = (f"Heat capacity: the lumped heat-sink capacitance ρ·c_p·V of base and fins ({cap_total:.4g} J/K). The "
+                f"base share ({100 * base_share:.0f} %) is uniform ρ·c_p·t per unit area; the fins' share is spread over "
+                "the base in proportion to the fin-side conductance η_o·h·A_t (uniform, as the fins are not "
+                "resolved): fin metal is taken at the local base temperature, so the delay of heat travelling up the "
+                "fins is neglected. The total equals the lumped capacitance.")
+        return {"node": node, "name": hs.name, "axes": lambda: box["axes"], "cap_total": cap_total, "power_at": power_at,
+                "problem": problem, "caps": caps, "capacity_note": note}
+    raise SpatialError(f"unsupported target '{target}'")
+
+
+def _spreading(ref: str, fp_mean, plate_mean, fp_q: list[dict], times) -> dict:
+    """Effective transient spreading resistance of a footprint: the constant R that best reproduces the history of the
+    footprint rise above the plate mean, dT(t) ~ R q(t), in the least-squares sense over the times the part feeds
+    heat in (q > 0), each sample weighted by the time it stands for: R = sum(w q dT) / sum(w q^2). The q^2 weight
+    makes the high-heat periods (where peaks arise) dominate and keeps R defined near t = 0, where q -> 0."""
+    q = np.array([d.get(ref, 0.0) for d in fp_q], float)
+    dT = np.asarray(fp_mean, float) - np.asarray(plate_mean, float)
+    t = np.asarray(times, float)
+    w = np.diff(t, prepend=t[0]) if len(t) else t
+    feed = q > 1e-9
+    den = float(np.sum((w * q * q)[feed]))
+    R = float(np.sum((w * q * dT)[feed]) / den) if den > 0 else None
+    k = int(np.argmax(q)) if len(q) else 0
+    return {"heat_in_w": [round(float(v), 6) for v in q], "spreading_resistance_k_w": R,
+            "peak_heat_in_w": float(q[k]) if len(q) else 0.0,
+            "spreading_at_peak_heat_k_w": float(dT[k] / q[k]) if len(q) and q[k] > 1e-9 else None}
