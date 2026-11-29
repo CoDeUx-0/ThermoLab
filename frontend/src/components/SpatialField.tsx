@@ -362,14 +362,14 @@ function CoupledTemps({ f }: { f: SpatialResult }) {
         <span className="text-fg-subtle">network re-solved with the resolved spreading; the steady run above is unchanged</span>
       </div>
       <table className="w-full text-xs tabular-nums">
-        <thead className="text-fg-muted"><tr>{['Component', 'Network', 'Coupled', 'Δ', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+        <thead className="text-fg-muted"><tr>{['Component', 'Network', 'Coupled', 'Δ', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'whitespace-nowrap text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
         <tbody>
           {comps.map((x) => (
             <tr key={x.id} className="hover:bg-panel">
               <td className="border-b border-line px-2 py-1"><button className="rounded-xs text-left text-fg hover:underline" onClick={() => select({ type: 'component', id: x.id })}>{x.name}</button><span className="ml-1 text-fg-subtle">{x.basis}</span></td>
               <td className="border-b border-line px-2 py-1 text-right">{degC(x.lumped_k)} °C</td>
               <td className="border-b border-line px-2 py-1 text-right font-medium text-fg">{degC(x.coupled_k)} °C</td>
-              <td className={`border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
+              <td className={`whitespace-nowrap border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
               <td className="border-b border-line px-2 py-1 text-right"><span className="inline-flex justify-end"><StatusChip status={x.status} /></span></td>
             </tr>
           ))}
@@ -398,15 +398,15 @@ function CoupledPeaks({ f, c }: { f: SpatialResult; c: TransientCoupling }) {
         <span className="text-fg-subtle">transient network re-run with the resolved spreading; the stored transient run is unchanged</span>
       </div>
       <table className="w-full text-xs tabular-nums">
-        <thead className="text-fg-muted"><tr>{['Component', 'Network peak', 'Coupled peak', 'Δ', 'at time', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+        <thead className="text-fg-muted"><tr>{['Component', 'Network peak', 'Coupled peak', 'Δ', 'at time', 'Status'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'whitespace-nowrap text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
         <tbody>
           {comps.map((x) => (
             <tr key={x.id} className="hover:bg-panel">
               <td className="border-b border-line px-2 py-1"><button className="rounded-xs text-left text-fg hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={() => select({ type: 'component', id: x.id })}>{x.name}</button><span className="ml-1 text-fg-subtle">{x.basis}</span></td>
-              <td className="border-b border-line px-2 py-1 text-right" title={`at ${tfmt(x.network_peak_time_s)}`}>{degC(x.network_peak_k)} °C</td>
-              <td className="border-b border-line px-2 py-1 text-right font-medium text-fg">{degC(x.coupled_peak_k)} °C</td>
-              <td className={`border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
-              <td className="border-b border-line px-2 py-1 text-right">{tfmt(x.coupled_peak_time_s)}</td>
+              <td className="whitespace-nowrap border-b border-line px-2 py-1 text-right" title={`at ${tfmt(x.network_peak_time_s)}`}>{degC(x.network_peak_k)} °C</td>
+              <td className="whitespace-nowrap border-b border-line px-2 py-1 text-right font-medium text-fg">{degC(x.coupled_peak_k)} °C</td>
+              <td className={`whitespace-nowrap border-b border-line px-2 py-1 text-right ${x.delta_k > 0.05 ? 'text-danger' : x.delta_k < -0.05 ? 'text-ok' : 'text-fg-muted'}`}>{x.delta_k > 0 ? '+' : ''}{fmt(x.delta_k, 1)} K</td>
+              <td className="whitespace-nowrap border-b border-line px-2 py-1 text-right">{tfmt(x.coupled_peak_time_s)}</td>
               <td className="border-b border-line px-2 py-1 text-right"><span className="inline-flex justify-end"><StatusChip status={x.status} /></span></td>
             </tr>
           ))}
@@ -522,11 +522,11 @@ function TransientView({ f }: { f: SpatialResult }) {
         <p className="mt-0.5 text-[11px] text-fg-subtle">Click the chart to show that time on the map.</p>
       </div>
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs @xl:grid-cols-3">
-        {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-fg-muted">{k}</dt><dd className="truncate tabular-nums text-fg" title={v}>{v}</dd></div>)}
+        {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-fg-muted">{k}</dt><dd className="tabular-nums text-fg [overflow-wrap:anywhere]">{v}</dd></div>)}
       </dl>
       {f.footprints.length > 0 && (
         <table className="mt-3 w-full text-xs tabular-nums">
-          <thead className="text-fg-muted"><tr>{['Footprint', 'Peak max', 'at', 'Peak mean', 'At this time'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+          <thead className="text-fg-muted"><tr>{['Footprint', 'Peak max', 'at', 'Peak mean', 'At this time'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'whitespace-nowrap text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
           <tbody>
             {transientFootprints(f).map((p) => {
               const k = times.findIndex((t) => t === fr.time_s)
@@ -582,11 +582,11 @@ function FieldStats({ f }: { f: SpatialResult }) {
   return (
     <>
       <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs @xl:grid-cols-4">
-        {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-fg-muted">{k}</dt><dd className="truncate tabular-nums text-fg" title={v}>{v}</dd></div>)}
+        {items.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-fg-muted">{k}</dt><dd className="tabular-nums text-fg [overflow-wrap:anywhere]">{v}</dd></div>)}
       </dl>
       {f.footprints.length > 0 && (
         <table className="mt-3 w-full text-xs tabular-nums">
-          <thead className="text-fg-muted"><tr>{['Footprint', 'Heat in', 'Mean', 'Max', 'Rise vs mean', 'Spreading R'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
+          <thead className="text-fg-muted"><tr>{['Footprint', 'Heat in', 'Mean', 'Max', 'Rise vs mean', 'Spreading R'].map((h, i) => <th key={h} className={`border-b border-line px-2 py-1 font-medium ${i ? 'whitespace-nowrap text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
           <tbody>
             {f.footprints.map((p) => (
               <tr key={p.ref}>
