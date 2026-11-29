@@ -216,3 +216,28 @@ def test_transient_spatial_run_requires_current_transient_run(client):
     client.put(f"/api/projects/{pid}", json=doc)
     stale = client.post(f"/api/projects/{pid}/spatial", json=body)
     assert stale.status_code == 409 and "out of date" in stale.json()["detail"]
+
+
+def test_transient_block_field_through_the_api(client):
+    p = client.post("/api/projects", json={"template": "demo_advanced"}).json()
+    pid = p["id"]
+    doc = client.get(f"/api/projects/{pid}").json()
+    doc["transient"].update(duration_s=120.0, time_step_s=4.0)
+    client.put(f"/api/projects/{pid}", json=doc)
+    client.post(f"/api/projects/{pid}/runs", json={"type": "transient"})
+    body = {"target": "component:q1", "model": "block", "analysis": "transient", "cells_long": 400, "max_cells": 4000,
+            "field_steps": 600, "heat_input": "right",
+            "layers": [{"name": "Die", "thickness_m": 0.0003, "k_w_mk": 150, "heated": True, "rho_cp_j_m3k": 1.63e6}]}
+    res = client.post(f"/api/projects/{pid}/spatial", json=body)
+    assert res.status_code == 201, res.text
+    r = res.json()["result"]
+    assert r["model"] == "block" and r["analysis"] == "transient" and r["summary"]["model"] == "block"
+    assert r["time"]["max_field_steps"] == 200  # 3D cap
+    assert set(r["frames"][0]["slices"]) == {"top", "mid", "bottom", "xz", "yz"}
+    assert r["heated_layer"]["lumped_junction_k"] is not None and "junction_k" in r["series"]
+    bad = [{**body, "heat_input": None}, {**body, "max_cells": 150_000}, {**body, "coupling": "two_way"},
+           {**body, "layers": [{**body["layers"][0], "rho_cp_j_m3k": -1}]}]
+    for b in bad:
+        assert client.post(f"/api/projects/{pid}/spatial", json=b).status_code == 422
+    plate = {"target": "component:pcb", "model": "plate", "analysis": "transient", "cells_long": 30, "heat_area_fraction": 0.5}
+    assert client.post(f"/api/projects/{pid}/spatial", json=plate).status_code == 422

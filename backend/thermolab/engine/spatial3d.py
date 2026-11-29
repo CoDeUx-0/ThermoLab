@@ -25,6 +25,8 @@ vertical sections through the hot spot) for display.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from ..model import Project
@@ -127,6 +129,9 @@ def _validate_layers(layers, face, L) -> None:
     for ly in layers:
         if not (ly.get("thickness_m", 0) > 0 and ly.get("k_w_mk", 0) > 0):
             raise Spatial3DError(f"layer '{ly.get('name', '?')}': thickness and conductivity must be positive")
+        rc = ly.get("rho_cp_j_m3k")
+        if rc is not None and not (np.isfinite(rc) and rc > 0):
+            raise Spatial3DError(f"layer '{ly.get('name', '?')}': volumetric heat capacity must be positive")
     if sum(bool(ly.get("heated")) for ly in layers) > 1:
         raise Spatial3DError("at most one layer can generate the heat (the die)")
     depth = L["xyz".index(face[0])]
@@ -136,26 +141,28 @@ def _validate_layers(layers, face, L) -> None:
                              f"from the {face} face")
 
 
-def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 60,
-                   k_override: float | None = None, heat_input: str | None = None,
-                   layers: list[dict] | None = None, heat_area_fraction: float = 1.0,
-                   max_cells: int | None = None) -> dict:
-    from .spatial import _k_desc, _k_fn  # shared helpers
+def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_override: float | None = None,
+                heat_input: str | None = None, layers: list[dict] | None = None, heat_area_fraction: float = 1.0,
+                max_cells: int | None = None, powered: bool | None = None) -> SimpleNamespace:
+    """Geometry of the block sub-model of component `cid`, independent of the lumped state: validated heat
+    input and layers, grid, conductivity, contact regions on each face. `node_ids`: the lumped node ids (the
+    component must have one). `powered`: whether the part generates heat at any time (default: power_w > 0;
+    transient runs also count a power schedule)."""
+    from .spatial import _k_fn  # shared helper
 
     P = next((c for c in project.components if c.id == cid), None)
     if P is None:
         raise Spatial3DError(f"component '{cid}' not found")
     node = f"component:{cid}"
-    T = {n["id"]: n["temperature_k"] for n in steady["nodes"]}
-    labels = {n["id"]: n["label"] for n in steady["nodes"]}
-    if node not in T:
+    if node not in node_ids:
         raise Spatial3DError(f"{P.name}: no lumped result for this component")
     if P.cutouts:
         raise Spatial3DError(f"{P.name} has cut-outs, which the 3D block model does not represent yet; use the 2D "
                              "plate model, or remove the cut-outs for a block estimate")
     if heat_input is not None and heat_input not in HEAT_INPUTS:
         raise Spatial3DError(f"heat input must be one of {', '.join(HEAT_INPUTS)}")
-    if P.power_w > 0 and heat_input is None:
+    powered = P.power_w > 0 if powered is None else powered
+    if powered and heat_input is None:
         if P.junction_to_case_k_w is not None:
             raise Spatial3DError(
                 f"{P.name} has a junction-to-case resistance, so its heat reaches the body at the case reference "
@@ -187,6 +194,17 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
     m = resolve_materials(project)[P.material_id]
     kbase, kdep = _k_fn(m, k_override)
 
+    def stack_profile(n_ax, values, body):
+        """Per-cell average of a layer property along the stack axis (cells counted from the block origin),
+        shaped to broadcast over [z, y, x]: (series=False) volume average of `values` with `body` for the rest."""
+        ax = "xyz".index(stack_face[0])
+        F = _layer_fractions(layers, L[ax], n_ax)
+        if stack_face.endswith("max"):
+            F = F[::-1]
+        shape = [1, 1, 1]
+        shape[2 - ax] = n_ax  # arrays are [z, y, x]
+        return ((F[:, :-1] * np.asarray(values, float)).sum(axis=1) + F[:, -1] * body).reshape(shape)
+
     def make_k(nx_, ny_, nz_):
         """Conductivity callable for a grid: isotropic without layers, (kx, ky, kz) with layers."""
         if not layers:
@@ -210,7 +228,7 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
             return tuple(kn if a == ax else kt for a in range(3))
         return k
 
-    def heated_source(nx_, ny_, nz_):
+    def heated_source(nx_, ny_, nz_, power_w):
         """Volumetric source (W/m^3) of the heated layer, restricted to the patch."""
         ax = "xyz".index(stack_face[0])
         n3 = (nx_, ny_, nz_)
@@ -223,11 +241,20 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
         idx = np.moveaxis(w, [2 - ax, 2 - a1, 2 - a2], [0, 1, 2])
         idx[:] = F[:, None, None] * mk.T[None, :, :]
         vcell = L[0] * L[1] * L[2] / (nx_ * ny_ * nz_)
-        return P.power_w * w / (w.sum() * vcell)
+        return power_w * w / (w.sum() * vcell)
 
-    kfn = make_k(nx, ny, nz)
-    pp = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx, ny=ny, nz=nz, conductivity=kfn,
-                           k_temperature_dependent=kdep)
+    def rho_cp_cells(nx_, ny_, nz_):
+        """Volumetric heat capacity per cell (J/m^3 K): the component material, and each layer's own value
+        where given (otherwise the material's), volume-averaged over the layers a cell holds."""
+        body = m.density_kg_m3 * m.specific_heat_j_kgk
+        out = np.full((nz_, ny_, nx_), body)
+        if layers:
+            ax = "xyz".index(stack_face[0])
+            vals = [ly.get("rho_cp_j_m3k") or body for ly in layers]
+            out = out * 0 + stack_profile((nx_, ny_, nz_)[ax], vals, body)
+        return out
+
+    shell = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx, ny=ny, nz=nz, conductivity=lambda T: T)
     n_of = {"x": nx, "y": ny, "z": nz}
     l_of = {"x": L[0], "y": L[1], "z": L[2]}
 
@@ -241,7 +268,7 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
 
     # contacts: other components, sinks mounted on this part, enclosure walls the block sits against
     touching: dict[str, list[tuple[str, np.ndarray, float, tuple]]] = {}
-    cover = {f: np.zeros(fv3d.face_shape(pp, f)) for f in fv3d.FACES}
+    cover = {f: np.zeros(fv3d.face_shape(shell, f)) for f in fv3d.FACES}
 
     def add(ref, face, rect):
         mk = face_mask(face, rect)
@@ -284,9 +311,27 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
             add(f"wall:{wall}:in", f, (0.0, L[a1], 0.0, L[a2]))
             wall_gap[f"wall:{wall}:in"] = max(gap, 0.0)
 
+    return SimpleNamespace(
+        P=P, cid=cid, node=node, lo=lo, hi=hi, L=L, layers=layers, stack_face=stack_face, heated=heated,
+        heat_input=heat_input, powered=powered, heat_area_fraction=heat_area_fraction, t_res=t_res, budget=budget,
+        nx=nx, ny=ny, nz=nz, material=m, k_override=k_override, kdep=kdep, make_k=make_k,
+        heated_source=heated_source, rho_cp_cells=rho_cp_cells, face_mask=face_mask, cell_area=cell_area,
+        l_of=l_of, touching=touching, cover=cover, sink_face=sink_face, wall_gap=wall_gap)
+
+
+def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, power_w: float | None = None):
+    """Block problem from a lumped state (`edges`: id, a, b, label, conductance_w_k, heat_flow_w, calc; `T`: node
+    temperatures), with the part's own power `power_w` (default: its nominal power). Returns the problem, the
+    footprints (contacts with their coupling) and the labels of connections spread over the whole surface."""
+    P, node, L, cid = S.P, S.node, S.L, S.cid
+    power_w = P.power_w if power_w is None else power_w
+    nx, ny, nz = S.nx, S.ny, S.nz
+    pp = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx, ny=ny, nz=nz, conductivity=S.make_k(nx, ny, nz),
+                           k_temperature_dependent=S.kdep)
+    cover, cell_area, touching = S.cover, S.cell_area, S.touching
     surface = 2 * (L[0] * L[1] + L[1] * L[2] + L[0] * L[2])
     footprints, uniform_named = [], []
-    for e in steady["edges"]:
+    for e in edges:
         if node not in (e["a"], e["b"]):
             continue
         other = e["b"] if e["a"] == node else e["a"]
@@ -328,18 +373,47 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
                 pp.loads.append(fv3d.FaceLoad(e["label"], f, np.full(fv3d.face_shape(pp, f), G / surface), T[other]))
             uniform_named.append(e["label"])
     vol = L[0] * L[1] * L[2]
-    in_face = stack_face if P.power_w > 0 else None
-    if P.power_w > 0 and heated is not None:
-        pp.source_w_m3 = heated_source(nx, ny, nz)
-    elif P.power_w > 0 and heat_input != "volume":
-        f = FACE_OF[heat_input]
+    if S.powered and S.heated is not None:
+        pp.source_w_m3 = S.heated_source(nx, ny, nz, power_w)
+    elif S.powered and S.heat_input != "volume":
+        f = FACE_OF[S.heat_input]
         a1, a2 = [c for c in "xyz" if c != f[0]]
-        mk = face_mask(f, _patch(l_of[a1], l_of[a2], heat_area_fraction))
-        pp.fluxes.append(fv3d.FaceFlux(f"Heat input ({heat_input} face)", f,
-                                       P.power_w * mk / (mk.sum() * cell_area(f))))
+        mk = S.face_mask(f, _patch(S.l_of[a1], S.l_of[a2], S.heat_area_fraction))
+        pp.fluxes.append(fv3d.FaceFlux(f"Heat input ({S.heat_input} face)", f,
+                                       power_w * mk / (mk.sum() * cell_area(f))))
         pp.source_w_m3 = None
     else:
-        pp.source_w_m3 = np.full((nz, ny, nx), P.power_w / vol)
+        pp.source_w_m3 = np.full((nz, ny, nx), power_w / vol)
+    return pp, footprints, uniform_named
+
+
+def coarse_problem(S: SimpleNamespace, pp: fv3d.BlockProblem, power_w: float | None = None) -> fv3d.BlockProblem:
+    """The same problem on half the cells in each direction (for the grid-convergence estimate)."""
+    L, nx, ny, nz = S.L, S.nx, S.ny, S.nz
+    power_w = S.P.power_w if power_w is None else power_w
+    return fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx // 2, ny=ny // 2, nz=nz // 2,
+                             conductivity=S.make_k(nx // 2, ny // 2, nz // 2),
+                             loads=[fv3d.FaceLoad(ld.name, ld.face, fv3d.coarsen_face(ld.g), ld.temperature_k) for ld in pp.loads],
+                             fluxes=[fv3d.FaceFlux(fl.name, fl.face, fv3d.coarsen_face(fl.q)) for fl in pp.fluxes],
+                             source_w_m3=(S.heated_source(nx // 2, ny // 2, nz // 2, power_w) if S.powered and S.heated is not None
+                                          else fv3d.coarsen3(pp.source_w_m3) if pp.source_w_m3 is not None else None),
+                             k_temperature_dependent=S.kdep)
+
+
+def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 60,
+                   k_override: float | None = None, heat_input: str | None = None,
+                   layers: list[dict] | None = None, heat_area_fraction: float = 1.0,
+                   max_cells: int | None = None) -> dict:
+    from .spatial import _k_desc  # shared helper
+
+    T = {n["id"]: n["temperature_k"] for n in steady["nodes"]}
+    labels = {n["id"]: n["label"] for n in steady["nodes"]}
+    S = block_setup(project, cid, T, cells_long, k_override, heat_input, layers, heat_area_fraction, max_cells)
+    P, node, lo, L, layers, stack_face, heated, heat_input = S.P, S.node, S.lo, S.L, S.layers, S.stack_face, S.heated, S.heat_input
+    t_res, budget, nx, ny, nz, m, kdep = S.t_res, S.budget, S.nx, S.ny, S.nz, S.material, S.kdep
+    wall_gap, sink_face = S.wall_gap, S.sink_face
+    pp, footprints, uniform_named = block_problem(S, steady["edges"], T, labels)
+    in_face = stack_face if P.power_w > 0 else None
 
     try:
         sol = fv3d.solve_block(pp, initial_k=T[node])
@@ -356,13 +430,7 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
                      f"side instead of the {int(cells_long)} requested.")
     if not sol.converged:
         warnings.append("The conductivity iteration did not converge; the field is not valid.")
-    cp = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx // 2, ny=ny // 2, nz=nz // 2,
-                           conductivity=make_k(nx // 2, ny // 2, nz // 2),
-                           loads=[fv3d.FaceLoad(ld.name, ld.face, fv3d.coarsen_face(ld.g), ld.temperature_k) for ld in pp.loads],
-                           fluxes=[fv3d.FaceFlux(fl.name, fl.face, fv3d.coarsen_face(fl.q)) for fl in pp.fluxes],
-                           source_w_m3=(heated_source(nx // 2, ny // 2, nz // 2) if P.power_w > 0 and heated is not None
-                                        else fv3d.coarsen3(pp.source_w_m3) if pp.source_w_m3 is not None else None),
-                           k_temperature_dependent=kdep)
+    cp = coarse_problem(S, pp)
     cs = fv3d.solve_block(cp, initial_k=T[node])
     d = float(np.max(np.abs(fv3d.coarsen3(sol.T) - cs.T)))
     grid = {"coarse_cells": [nx // 2, ny // 2, nz // 2], "max_difference_k": d, "estimated_error_k": d / 3}

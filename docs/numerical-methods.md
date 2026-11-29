@@ -163,9 +163,30 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 
 **Outputs.** Up to 41 stored frames (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
 
-**Not covered.** Heat-sink bases, 3D blocks and two-way coupling remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
+**Not covered.** Heat-sink bases and two-way coupling remain steady-only (3D blocks: §2.6). k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`)
+### 2.6 Transient 3D block fields (`fv3d.step_block`, `spatial3d_transient.py`)
+
+The transient field of a thick part solves
+
+    ρ c_p ∂T/∂t = ∇·(k ∇T) + q‴(t)
+
+on the 3D operator of §2.3, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/Δt Tⁿ.
+
+- **Face nodes.** A and b are the steady operator with the boundary face nodes eliminated. Face nodes carry no heat capacity, so the elimination is exact at every step (the same half-cell closure as the steady model).
+- **Energy balance.** Every step reports |source + flux in − load out − stored| / scale, with stored = Σ C (Tⁿ⁺¹ − Tⁿ)/Δt.
+- **Linear solve.** The system is solved for the increment Tⁿ⁺¹ − Tⁿ (warm start from the previous step, CG relative residual 1e-12 on the increment). Up to 6,000 cells: sparse direct. Up to 30,000 cells: CG preconditioned by a kept sparse factor of an earlier step's matrix (refactored when CG needs more than 12 iterations; typically 2 factorizations per run and 4 iterations per step). Above that: Jacobi-preconditioned CG (≈ 300 iterations per step at 60k cells).
+- **Co-stepping.** As in §2.5: the lumped network is re-solved with the project's transient settings, and after each field step the block problem is rebuilt from that step's lumped state by the same builder as the steady block model (`spatial3d.block_problem`). That covers contacts over their regions, per-face convection on exposed area, uniform connections, the heat input face, the heated patch or heated layer, internal layers, and the part's power at that time (schedules included). Footprint coupling is decided per step.
+- **Heat capacity.** Per cell, from the component material's ρ c_p. A layer may give its own `rho_cp_j_m3k`; otherwise it takes the material's. Cells holding several layers use the volume average. The total is scaled to the lumped node capacitance (ρ c_p V of the material), so both models store the same heat per kelvin.
+- **Junction.** The lumped junction node is massless: T_j = T_case + P·R_jc at every instant. A heated die layer in the block has the heat capacity of its share of the volume, so after a power step it can lag the lumped junction. Both histories are reported; the field's die includes the path that R_jc represents.
+- **Limits.** At most 200 field steps (the field steps every m lumped steps). The default cell budget is 20,000, and at most 60,000 is allowed.
+- **Runtime.** Demo power transistor, 5,400 s at 1 s, 200 field steps, fine + coarse + 2Δt runs: ≈ 20 s at 20k cells (with or without a tab / attach / die stack), ≈ 95 s at 60k cells.
+- **Error estimates.** Grid: the same run on half the cells in each direction (Richardson, difference / 3). Time step: the same grid at twice the field step.
+- **Outputs.** Times, plus block max / mean / min and the lumped node at every field step. With a heated layer, also its maximum and the lumped junction history. Then the peak, its time and 3D hot spot, and up to 21 frames (always including the peak). Each frame holds the top, mid and bottom cell layers and the x–z / y–z sections through the peak hot spot, rounded to 1 mK. Per-footprint histories and the worst per-step energy balance complete the result.
+
+**Not covered.** Cut-outs (as in §2.3), two-way coupling, and k(T) within a step (it is evaluated at the previous step).
+
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`, `test_fv3d_transient.py`, `test_spatial3d_transient.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -206,6 +227,14 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 | Transient field with k → ∞, same step | Lumped transient history | Within 1e-4 K over a 16 K rise; lumped history identical to the stored run |
 | Transient run to steady state | Steady sub-model field | Within 5e-5 K |
 | Demo transient field | Energy balance per step | < 1e-8 (observed 5e-12) |
+| 3D transient: 2 × 2 × 2 block, exchange g on all faces | Exact backward-Euler decay (T₀ − T∞)/(1 + G_cΔt/C_c)ⁿ, G_c = series half cell + 1/g over three faces | Exact to 1e-10; balance < 1e-12 |
+| 3D transient: slab, held face, adiabatic elsewhere | Fourier series solution at Fo = 0.15 | Max error 0.57 → 0.14 → 0.034 K of 40 K (ratios 4.1, 4.0 with Δz/2, Δt/4) |
+| 3D transient step, mixed exchange, direct and CG | Energy: source + flux in − outflow = stored | < 1e-9 |
+| 3D transient: kept-factor CG vs Jacobi CG | Same steps while the boundary data drift | Within 1e-8 K, fewer iterations, refactored only when needed |
+| 3D transient: long steps | Steady block field | Within 1e-6 K |
+| Transient block with k → ∞, same step | Lumped transient history | Block mean within 1e-4 K over a 15 K rise; span < 1e-4 K |
+| Transient block run to steady state (40,000 s) | Steady block sub-model field | Within 5e-4 K (frames stored to 1 mK) |
+| Layered transient block (tab, attach, heated die), 20k cells | Energy balance per step | < 1e-8 (observed 4e-10); the die is the hottest point |
 
 ## 4. Integration study: FEA and CFD engines
 

@@ -97,6 +97,15 @@ Range = min/max over ambient, component bodies and wall surface nodes (`thermalR
   - **Chart**: plate max (`danger`), plate mean (`accent`) and the lumped node (`fg-muted`, dashed) vs time, with an `accent` cursor at the frame shown. Clicking the chart seeks the map. The time unit follows the run length: s up to 10 min, min up to 2 h, then h.
   - **Badges**: grid error and **time-step error**, each `ok` at ≤ 0.5 K, otherwise `warn` with a matching warning line.
   - Transient fields are not drawn on the canvas, which has no single time to show.
+- **Transient 3D block** (thick parts):
+  - **Analysis** is shown for every component, including block-only parts. In transient mode the Model control stays, beside **Time steps (max)**. For a block that is 50 · 100 · 200, and the grid presets are 20k · 60k (default 20k).
+  - **Heat input and internal layers**: the same controls and validation as the steady block. The layer rows gain a ρc_p column (MJ/m³·K, placeholder "body"; empty means the component material's). A footnote says the block total is scaled to the lumped capacity.
+  - **Solving**: spinner with "Solving the 3D field at every time step…"; the button title says it can take up to a minute.
+  - **Result**: the slice switcher (Top · Mid · Bottom · x–z · y–z) sits above the player, which works as for plates. Sections pass through the hot spot at the peak.
+  - **Colour range**: one range across all frames and slices, so any two views compare. The ring marks the hottest cell of the slice shown at the time shown.
+  - **Chart**: block max (`danger`), block mean (`accent`) and the lumped node (`fg-muted`, dashed). With a heated layer it adds the layer max (`warn`) and the lumped junction (`info`, dashed).
+  - **Stats**: peak and time, 3D hot spot, lumped at peak, and final values. With a heated layer, its peak vs the lumped junction peak with their times and the difference. Then time steps, energy balance and solve time.
+  - Empty result (no frames): one line of text.
 - **Coupling control**:
   - A segmented One-way / Two-way control. Heat-sink bases show "One-way only" with a tooltip explaining why.
   - The primary button reads "Solve coupled" in two-way mode.
@@ -135,3 +144,4 @@ Top bar 44 px · left sidebar 264 px · right inspector 320 px · bottom panel 2
 - 2026-11-28 — A transient field is never shown on the canvas. Rationale: the canvas shows one state of the design; a frame from a time series there would read as the steady result.
 - 2026-11-28 — Removed cells are shown as hatched openings, never coloured. Rationale: a hole has no temperature; colouring it with the scale's low end would read as a cold spot.
 - 2026-11-28 — The heat-input face of a 3D block with R_jc is a required user choice, never a default. Rationale: the lumped model does not know where the case reference surface is, and a volumetric default overstated internal rises by up to 39 K in the demo.
+- 2026-11-28 — Transient 3D block fields use one colour range across every frame and slice, and the sections are fixed through the hot spot at the peak, not re-cut per frame. Rationale: frames and slices must compare directly, and a moving section would hide where the peak builds. The heated-layer peak is shown beside the lumped junction peak, never in its place, because the lumped junction is massless.

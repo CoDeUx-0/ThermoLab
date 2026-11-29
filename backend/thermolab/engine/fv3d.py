@@ -16,6 +16,8 @@ Conductivity may be anisotropic per cell: the conductivity callable returns eith
 (isotropic) or a tuple (kx, ky, kz). This represents layered bodies on a uniform grid, with each
 cell's layer fractions averaged in series across the layers and in parallel along them.
 
+Transient: step_block takes one backward-Euler step with a per-cell heat capacity (same operator).
+
 Linear solve: sparse direct (SuperLU) for small grids; above DIRECT_MAX unknowns, conjugate
 gradients with a Jacobi preconditioner (the matrix is symmetric positive definite) to a relative
 residual of 1e-12, falling back to the direct solver if CG does not converge.
@@ -118,12 +120,17 @@ def _kxyz(k):
     return tuple(k) if isinstance(k, (tuple, list)) else (k, k, k)
 
 
-def _linear_solve(A: sp.csr_matrix, b: np.ndarray, x0: np.ndarray | None = None) -> np.ndarray:
+def _linear_solve(A: sp.csr_matrix, b: np.ndarray, x0: np.ndarray | None = None, count: list | None = None) -> np.ndarray:
     if A.shape[0] <= DIRECT_MAX:
         return spla.spsolve(A.tocsc(), b)
     d = A.diagonal()
     M = spla.LinearOperator(A.shape, lambda v: v / d)
-    x, info = spla.cg(A, b, x0=x0, rtol=1e-12, atol=0.0, maxiter=20 * int(round(A.shape[0] ** (1 / 3))) + 2000, M=M)
+    cb = None
+    if count is not None:
+        def cb(_x):
+            count[0] += 1
+    x, info = spla.cg(A, b, x0=x0, rtol=1e-12, atol=0.0, maxiter=20 * int(round(A.shape[0] ** (1 / 3))) + 2000, M=M,
+                      callback=cb)
     if info != 0:
         return spla.spsolve(A.tocsc(), b)
     return x
@@ -204,6 +211,18 @@ def solve_block(pp: BlockProblem, tol_k: float = 1e-6, max_iter: int = 50, initi
         if not pp.k_temperature_dependent or delta < tol_k:
             converged = True
             break
+    load_heat, face_T, flux_heat, q = _exchange(pp, T, load_g)
+    inflow = q + sum(flux_heat)
+    out = sum(load_heat)
+    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat), 1e-12)
+    dx, dy, dz = pp.lx / pp.nx, pp.ly / pp.ny, pp.lz / pp.nz
+    return BlockSolution(T=T, x=(np.arange(pp.nx) + 0.5) * dx, y=(np.arange(pp.ny) + 0.5) * dy,
+                         z=(np.arange(pp.nz) + 0.5) * dz, load_heat_w=load_heat, face_temperature_k=face_T, flux_heat_w=flux_heat, source_w=q,
+                         energy_balance_error=abs(inflow - out) / scale, iterations=it, converged=converged)
+
+
+def _exchange(pp: BlockProblem, T: np.ndarray, load_g: dict):
+    """Heat leaving through each load, face-node temperatures, heat entering through each flux, source (W)."""
     load_heat = [0.0] * len(pp.loads)
     face_T = {}
     for f, (sl, Gh, Q, gA, lds, S, ST, held, T_held, held_by) in load_g.items():
@@ -224,13 +243,97 @@ def solve_block(pp: BlockProblem, tol_k: float = 1e-6, max_iter: int = 50, initi
         flux_heat.append(float(np.sum(fl.q) * area))
     vol = pp.lx * pp.ly * pp.lz / (pp.nx * pp.ny * pp.nz)
     q = float(np.sum(pp.source_w_m3) * vol) if pp.source_w_m3 is not None else 0.0
-    inflow = q + sum(flux_heat)
-    out = sum(load_heat)
-    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat), 1e-12)
-    dx, dy, dz = pp.lx / pp.nx, pp.ly / pp.ny, pp.lz / pp.nz
-    return BlockSolution(T=T, x=(np.arange(pp.nx) + 0.5) * dx, y=(np.arange(pp.ny) + 0.5) * dy,
-                         z=(np.arange(pp.nz) + 0.5) * dz, load_heat_w=load_heat, face_temperature_k=face_T, flux_heat_w=flux_heat, source_w=q,
-                         energy_balance_error=abs(inflow - out) / scale, iterations=it, converged=converged)
+    return load_heat, face_T, flux_heat, q
+
+
+@dataclass
+class BlockStep:
+    T: np.ndarray             # (nz, ny, nx) at the end of the step
+    load_heat_w: list[float]  # heat leaving through each load (>0 out), same order as loads
+    flux_heat_w: list[float]  # heat entering through each flux
+    source_w: float
+    stored_w: float           # rate of heat storage over the step: sum C (T - T_old) / h
+    energy_balance_error: float  # |source + flux in - load out - stored| / scale
+    cg_iterations: int | None  # None: direct solve
+
+
+FACTOR_MAX = 30_000  # transient steps: largest grid whose sparse factor is kept as a CG preconditioner
+REFACTOR_ITERATIONS = 12  # refactor when CG preconditioned by the kept factor needs more iterations than this
+
+
+def _factored_cg(M: sp.csr_matrix, b: np.ndarray, cache: dict, count: list) -> np.ndarray:
+    """CG on M x = b preconditioned by an exact sparse factor of an earlier step's matrix (kept in `cache`).
+    Over a transient the matrix changes only through the boundary data and k(T), so the old factor is a nearly
+    exact SPD preconditioner and CG needs a few iterations; when it needs more than REFACTOR_ITERATIONS, the
+    current matrix is factored again (symmetric ordering, no pivoting: the matrix is SPD)."""
+    def run(lu, maxiter):
+        k = [0]
+
+        def cb(_x):
+            k[0] += 1
+        P = spla.LinearOperator(M.shape, lu.solve)
+        x, info = spla.cg(M, b, x0=np.zeros_like(b), rtol=1e-12, atol=0.0, maxiter=maxiter, M=P, callback=cb)
+        count[0] += k[0]
+        return x, info, k[0]
+
+    lu = cache.get("lu")
+    if lu is not None:
+        x, info, k = run(lu, REFACTOR_ITERATIONS)
+        if info == 0:
+            return x
+    lu = spla.splu(M.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True})
+    cache["lu"] = lu
+    cache["factorizations"] = cache.get("factorizations", 0) + 1
+    x, info, _ = run(lu, 50)
+    return x if info == 0 else spla.spsolve(M.tocsc(), b)
+
+
+def step_block(pp: BlockProblem, T_old: np.ndarray, capacitance_j_k: np.ndarray, h: float,
+               cache: dict | None = None) -> BlockStep:
+    """One backward-Euler step of transient conduction in the block,
+
+        rho c_p dT/dt = div(k grad T) + q''',
+
+    with per-cell heat capacity `capacitance_j_k` (J/K, shape nz x ny x nx) and step h (s):
+
+        (A + C/h) T = b + C/h T_old.
+
+    A and b are the steady operator with the face nodes eliminated: face nodes carry no heat capacity, so the
+    elimination is exact at every step. All boundary data are those of `pp` (the end of the step); k(T) is
+    evaluated at T_old (lagged one step, so each step is one linear solve). Above DIRECT_MAX unknowns:
+    Jacobi-preconditioned CG on the increment T - T_old, starting from zero, i.e. warm-started from T_old (C/h
+    makes the system better conditioned than the steady one), direct solve as the fallback. With a `cache` dict
+    (one per stepping sequence) and up to FACTOR_MAX unknowns, CG is instead preconditioned by a kept sparse
+    factor of an earlier step's matrix (see _factored_cg). The discrete energy balance source + flux in - load out = stored is
+    reported for every step. Without any exchange to a fixed temperature the system stays non-singular."""
+    errs = [e for e in validate_block(pp) if not e.startswith("no path")]
+    if errs:
+        raise ValueError("; ".join(errs))
+    if not h > 0:
+        raise ValueError("time step must be positive")
+    C = np.asarray(capacitance_j_k, float)
+    if C.shape != (pp.nz, pp.ny, pp.nx) or not np.all(np.isfinite(C)) or not np.all(C > 0):
+        raise ValueError("heat capacity must be positive and finite in every cell")
+    T_old = np.asarray(T_old, float)
+    A, b, load_g = _assemble(pp, pp.conductivity(T_old))
+    M = (A + sp.diags((C / h).ravel())).tocsr()
+    rhs = b + (C / h * T_old).ravel()
+    # solve for the increment: CG's relative tolerance then applies to the change over the step (warm start
+    # from T_old), which keeps the energy balance tight when the step changes the field little
+    it = [0]
+    r0 = rhs - M @ T_old.ravel()
+    n = M.shape[0]
+    if cache is not None and DIRECT_MAX < n <= FACTOR_MAX:
+        d = _factored_cg(M, r0, cache, it)
+    else:
+        d = _linear_solve(M, r0, np.zeros_like(r0), it)
+    T = T_old + d.reshape(T_old.shape)
+    load_heat, _, flux_heat, q = _exchange(pp, T, load_g)
+    stored = float(np.sum(C * (T - T_old)) / h)
+    scale = max(abs(q) + sum(abs(v) for v in flux_heat), sum(abs(v) for v in load_heat), abs(stored), 1e-12)
+    err = abs(q + sum(flux_heat) - sum(load_heat) - stored) / scale
+    return BlockStep(T=T, load_heat_w=load_heat, flux_heat_w=flux_heat, source_w=q, stored_w=stored,
+                     energy_balance_error=err, cg_iterations=it[0] if M.shape[0] > DIRECT_MAX else None)
 
 
 def coarsen3(T: np.ndarray) -> np.ndarray:
