@@ -139,9 +139,9 @@ A component can carry through-thickness cut-outs: round holes or rectangles (slo
 
 **Not supported:** the 3D block model (cut-out parts offer the plate model only), cut-outs that do not go through the part, and arbitrary polygons. A Gmsh / scikit-fem path stays the route for curved outlines that the staircase mask does not resolve.
 
-### 2.5 Transient fields (`fv2d.step_plate`, `spatial_transient.py`)
+### 2.5 Transient fields (`fv2d.step_plate`, `spatial_transient.py`, `spatial_coupled.py`)
 
-The transient field of a board or plate solves
+The transient field of a board, plate or heat-sink base solves
 
     ρ c_p t ∂T/∂t = ∇·(k t ∇T) − Σ g_j(t) (T − T_j(t)) + q″(t)
 
@@ -163,9 +163,19 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 
 **Outputs.** Up to 41 stored frames (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
 
-**Not covered.** Heat-sink bases, 3D blocks and two-way coupling remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
+**Heat-sink bases.** The base problem is built per step by the same builder as the steady base model (`spatial._sink_problem`): the lumped mounting heat flow imposed over the contact footprint, the fin-array conductance η_o·h·A_t and the envelope radiation spread uniformly, user connections uniform. The lumped heat-sink node capacitance is ρ c_p V of base **and** fins. The base share (footprint × base thickness / solid volume; 45 % for the demo CPU sink) is uniform ρ c_p t per unit area. The fins' share is spread over the base in proportion to the fin-side conductance field (the first load), i.e. fin metal is stored where the fins exchange heat; with the unresolved, uniform fin array this is uniform too. This takes the fin metal at the local base temperature and so neglects the delay of heat travelling up the fins. The total equals the lumped capacitance, so k → ∞ reproduces the lumped heat-sink history (tested for the CPU sink and the wall sink). Two-way coupling does not apply: the base already carries the Lee et al. spreading resistance in the network.
 
-## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`)
+**Two-way coupling (transient).** An outer fixed-point iteration around the whole transient run:
+
+1. run the transient field one-way;
+2. for each part that feeds heat into the plate through a footprint over a user connection, take its effective transient spreading resistance: the constant R that best reproduces the footprint-rise history ΔT(t) = T̄_fp(t) − T̄_plate(t) ≈ R q(t) in the least-squares sense over the times it feeds heat (q > 0), each sample weighted by the time it stands for: R = Σ w q ΔT / Σ w q². A single series resistance cannot vary in time. The q² weight makes the high-heat periods, where the peaks arise, dominate, and keeps R defined near t = 0, where q → 0 and ΔT/q is ill-conditioned. A peak-time value would ignore the rest of the history; a plain time average of ΔT/q would be dominated by the start;
+3. put R in series with that connection (`runner._add_series_resistance`, the same path as the steady two-way coupling), re-run the lumped transient and the field on it, and repeat until every added resistance changes by less than 1 % (at most 8 rounds; convergence and history are reported).
+
+The corrected component peaks (and their times) come from the lumped transient with the converged resistances (`run_transient(project, extra_resistance)`), and are compared per component with the stored transient run, with limit status on the component's limit basis. The stored run is not modified. On the demo (one hour, fan off at 30 min, 60 cells, 300 field steps) the iteration converges in 3 rounds (last change 0.3 %): R = 3.54 K/W under the CPU and 7.66 K/W under the VRM (steady two-way: 3.47 and 8.00 K/W). CPU junction peak 131.1 → 153.5 °C (+22.4 K), VRM 125.6 → 148.0 °C (+22.4 K), board −5.5 K; all peaks at the end of the run. A constant R cannot represent the early, storage-dominated part of the response exactly; the fit is weighted towards the high-heat periods that set the peaks. Each round is a full transient field run (about 13 s on the demo).
+
+**Not covered.** 3D blocks remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
+
+## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`, `test_spatial_transient_sink_coupled.py`)
 
 | Test | Reference | Result |
 |---|---|---|
@@ -206,6 +216,10 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 | Transient field with k → ∞, same step | Lumped transient history | Within 1e-4 K over a 16 K rise; lumped history identical to the stored run |
 | Transient run to steady state | Steady sub-model field | Within 5e-5 K |
 | Demo transient field | Energy balance per step | < 1e-8 (observed 5e-12) |
+| Transient sink base with k → ∞, same step | Lumped heat-sink history (capacitance incl. fins) | Mean within 2e-3 K over a 34 K (CPU sink) and 9 K (wall sink) rise; lumped history equal to a direct solve within 1e-4 K (output rounding) |
+| Transient sink base run to steady state | Steady base field | Within 5e-5 K (CPU sink), 3e-5 K (wall sink); energy balance < 1e-10 |
+| Two-way transient, k → ∞ | No correction | Added R < 1e-3 K/W, all peak changes < 0.01 K |
+| Two-way transient on the demo | Fixed point within 1 % | Converges (3 rounds at 60 cells); CPU peak rises (+22.4 K) with positive spreading resistance, board node cools |
 
 ## 4. Integration study: FEA and CFD engines
 
@@ -235,5 +249,5 @@ ThermoLab should not rebuild general 3D FEM or CFD solvers. The table below show
 1. ~~Two-way coupling~~: done (§2.2).
 1. ~~3D blocks for thick parts~~: done (§2.3).
 2. ~~Non-rectangular plates and cut-outs~~: done on a masked FV grid (§2.4). Curved outlines beyond the staircase mask would still need a Gmsh mesh.
-3. ~~Transient fields~~: done for boards and plates (§2.5). Heat-sink bases and 3D blocks could follow on the same pattern.
+3. ~~Transient fields~~: done for boards, plates and heat-sink bases, with two-way coupling for boards and plates (§2.5). 3D blocks could follow on the same pattern.
 4. **Several plates coupled at once** (e.g. a board and the sink base together).

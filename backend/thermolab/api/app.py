@@ -18,6 +18,7 @@ from ..demo import advanced_cooling_project, demo_project
 from ..engine.enclosure import validate
 from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
 from ..engine.spatial import SpatialError, coupled_spatial_analysis, spatial_analysis, spatial_targets
+from ..engine.spatial_coupled import coupled_transient_spatial_analysis
 from ..engine.spatial_transient import transient_spatial_analysis
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
@@ -294,8 +295,8 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
 
 def _transient_base(pid: str, p, body: SpatialRequest) -> tuple[dict, str]:
     """Checks shared by the synchronous and the job endpoints (409 / 422 before any solving): the latest
-    transient run must be converged and current, and the request must describe a one-way 2D plate field of a
-    board or plate."""
+    transient run must be converged and current, and the request must describe a 2D plate field of a board,
+    plate or heat-sink base (two-way coupling for boards and plates)."""
     base = next((r for r in store.list_runs(pid) if r["type"] == "transient"), None)
     if base is None or base["result"]["status"] != "converged":
         raise HTTPException(409, "Run a converged transient analysis first; the transient field follows it step by "
@@ -304,22 +305,36 @@ def _transient_base(pid: str, p, body: SpatialRequest) -> tuple[dict, str]:
     if base["input_hash"] != h:
         raise HTTPException(409, "The latest transient run is out of date with the saved project. Re-run the "
                                  "transient analysis first.")
-    if body.coupling == "two_way" or body.model == "block" or body.layers or body.heat_area_fraction < 1:
-        raise HTTPException(422, "transient fields use the one-way 2D plate model only")
+    if body.model == "block" or body.layers or body.heat_area_fraction < 1:
+        raise HTTPException(422, "transient fields use the 2D plate model; the 3D block model, internal layers and a "
+                                 "heated patch are available for steady fields only")
     tg = next((t for t in spatial_targets(p) if t["ref"] == body.target), None)  # the engine re-checks these
     if tg is None:
         raise HTTPException(422, f"unknown spatial target '{body.target}'")
-    if not body.target.startswith("component:") or "plate" not in tg["models"]:
-        raise HTTPException(422, f"{tg['name']}: transient fields are available for boards and plates (2D model) only")
+    if "plate" not in tg["models"]:
+        raise HTTPException(422, f"{tg['name']}: transient fields use the 2D plate model (boards, plates and heat-sink "
+                                 "bases); this part is modelled as a 3D block only")
+    if body.coupling == "two_way" and not body.target.startswith("component:"):
+        raise HTTPException(422, "two-way coupling applies to boards and plates; a heat-sink base already carries a "
+                                 "spreading resistance in the network")
     return base, h
+
+
+def _solve_transient_field(p, body: SpatialRequest, base: dict, progress=None, should_cancel=None) -> dict:
+    if body.coupling == "two_way":
+        return coupled_transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk,
+                                                  body.field_steps, base["result"], progress=progress,
+                                                  should_cancel=should_cancel)
+    return transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk, body.field_steps,
+                                      progress=progress, should_cancel=should_cancel)
 
 
 def _store_transient_spatial(pid: str, p, body: SpatialRequest, base: dict, h: str, result: dict) -> dict:
     result["base_run_id"] = base["id"]
     result["input_hash"] = h
-    result["coupling"] = {"mode": "one_way"}
+    result.setdefault("coupling", {"mode": "one_way"})
     result["summary"] = {"target": result["target"], "name": result["name"], "model": "plate", "analysis": "transient",
-                         "coupling": "one_way", "max_temperature_k": result["stats"]["max_k"],
+                         "coupling": result["coupling"]["mode"], "max_temperature_k": result["stats"]["max_k"],
                          "peak_time_s": result["stats"]["peak_time_s"], "cells": result["cells"]}
     existing = store.list_runs(pid)
     run = {
@@ -333,12 +348,12 @@ def _store_transient_spatial(pid: str, p, body: SpatialRequest, base: dict, h: s
 
 
 async def _transient_spatial_run(pid: str, p, body: SpatialRequest):
-    """Transient 2D field of a board or plate, co-stepped with the lumped transient. The latest transient run must
-    be converged and current: the field is presented alongside it and must describe the same design."""
+    """Transient 2D field of a board, plate or heat-sink base, co-stepped with the lumped transient (two-way coupling
+    for boards and plates). The latest transient run must be converged and current: the field is presented alongside
+    it and must describe the same design."""
     base, h = _transient_base(pid, p, body)
     try:
-        result = await run_in_threadpool(transient_spatial_analysis, p, body.target, body.cells_long,
-                                         body.k_inplane_w_mk, body.field_steps)
+        result = await run_in_threadpool(_solve_transient_field, p, body, base)
     except SpatialError as exc:
         raise HTTPException(422, str(exc)) from exc
     return _store_transient_spatial(pid, p, body, base, h, result)
@@ -355,8 +370,7 @@ def start_spatial_job(pid: str, body: SpatialRequest):
     base, h = _transient_base(pid, p, body)
 
     def work(progress, should_cancel):
-        return transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk, body.field_steps,
-                                          progress=progress, should_cancel=should_cancel)
+        return _solve_transient_field(p, body, base, progress, should_cancel)
 
     job = jobs.submit(pid, work, lambda result: _store_transient_spatial(pid, p, body, base, h, result))
     return {"job_id": job.id, "status": job.status}

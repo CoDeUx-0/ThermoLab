@@ -315,7 +315,22 @@ export interface TransientFootprint {
   name: string; ref: string; side?: 'top' | 'bottom'; coupling: 'heat_flow' | 'temperature'; contact_area_m2: number
   peak_max_k: number; peak_time_s: number; peak_mean_k: number; final_mean_k: number; mean_k: number[]
   rect_m: [number, number, number, number]
+  /** lumped network edge carrying this footprint's heat, its lumped heat into the plate per time, and the
+   * least-squares effective spreading resistance over the times it feeds heat (null when it never does) */
+  edge_id?: string | null; heat_in_w?: number[]; spreading_resistance_k_w?: number | null; peak_heat_in_w?: number
 }
+
+/** Two-way coupling of a transient field (`coupling` when `analysis` is transient and mode is two_way). */
+export interface TransientCoupling {
+  mode: 'two_way'; analysis: 'transient'; converged: boolean; iterations: number; tolerance: number
+  edges: { edge_id: string; label: string; footprint: string; added_resistance_k_w: number
+    one_way_peak_heat_w: number | null; coupled_peak_heat_w: number | null }[]
+  components: { id: string; name: string; basis: 'junction' | 'case'; network_peak_k: number; network_peak_time_s: number
+    coupled_peak_k: number; coupled_peak_time_s: number; delta_k: number; limit_k: number | null
+    status: LimitStatus; network_status: LimitStatus }[]
+}
+export const transientCoupling = (f: SpatialResult) =>
+  f.analysis === 'transient' && f.coupling?.mode === 'two_way' ? f.coupling as unknown as TransientCoupling : null
 
 export const transientFootprints = (f: SpatialResult) => f.footprints as unknown as TransientFootprint[]
 export const transientStats = (f: SpatialResult) => f.stats as SpatialResult['stats'] & TransientFieldStats

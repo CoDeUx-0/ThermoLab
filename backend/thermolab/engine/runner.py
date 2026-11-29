@@ -250,11 +250,13 @@ def run_steady(project: Project, extra_resistance: dict[str, float] | None = Non
     }
 
 
-def run_transient(project: Project) -> dict:
+def run_transient(project: Project, extra_resistance: dict[str, float] | None = None) -> dict:
     t0 = time.perf_counter()
     tc = project.transient
     try:
         built = build(project, transient=tc)
+        if extra_resistance:
+            _add_series_resistance(built, extra_resistance)
         T_init = tc.initial_temperature_k if tc.initial_temperature_k is not None else project.environment.ambient_temperature_k
         out_every = max(1, int(math.ceil((tc.duration_s / tc.time_step_s) / 600)))
         res = solve_transient(built.network, TransientSettings(

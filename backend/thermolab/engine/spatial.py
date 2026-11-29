@@ -288,6 +288,15 @@ def _component_problem(project, steady, T, labels, cid, cells_long, k_override, 
 
 # ------------------------------------------------------------------------------------------
 def _sink_plate(project, steady, T, labels, hid, cells_long, k_override):
+    pp, footprints, node, name, axes, origin, assumptions = _sink_problem(project, steady, T, labels, hid, cells_long,
+                                                                          k_override)
+    return _finish(pp, footprints, node, name, T, axes, origin, assumptions)
+
+
+def _sink_problem(project, steady, T, labels, hid, cells_long, k_override):
+    """Plate problem of a heat-sink base from a lumped state (`steady`-shaped edges with conductance, heat flow and
+    calc; `T` node temperatures). The first load is always the fin-array convection (the transient model distributes
+    the fins' heat capacity in proportion to it)."""
     hs = next((h for h in project.heat_sinks if h.id == hid), None)
     if hs is None:
         raise SpatialError(f"heat sink '{hid}' not found")
@@ -349,7 +358,7 @@ def _sink_plate(project, steady, T, labels, hid, cells_long, k_override):
     ]
     if uniform_named:
         assumptions.append("Connections without a defined location are spread uniformly: " + "; ".join(uniform_named) + ".")
-    return _finish(pp, footprints, node, hs.name, T, (AXES[a1], AXES[a2]), (slo[a1], slo[a2]), assumptions)
+    return pp, footprints, node, hs.name, (AXES[a1], AXES[a2]), (slo[a1], slo[a2]), assumptions
 
 
 # ------------------------------------------------------------------------------------------

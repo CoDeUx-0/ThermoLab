@@ -130,5 +130,3 @@ def test_cutouts_and_restrictions(short_project):
     assert any(v is None for row in r["frames"][-1]["temperature_k"] for v in row)
     with pytest.raises(SpatialError):
         transient_spatial_analysis(p, "component:q1")  # block-only part
-    with pytest.raises(SpatialError):
-        transient_spatial_analysis(p, "heatsink:hs_cpu")
