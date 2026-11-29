@@ -6,6 +6,7 @@ import { C0, U, degC, fmt, fmtDuration, fmtSig } from '../lib/units'
 import { useStale, useWS, type SpatialJobState } from '../store/workspace'
 import { transientCoupling, transientFootprints, transientStats, type CouplingMode, type TransientCoupling, type HeatInput, type LayerSpec, type SpatialModel, type SpatialResult, type SpatialSlice, type SpatialTarget } from '../types/results'
 import { ChartFrame, LineChart, useWidth } from './charts'
+import { TransientBlockView } from './TransientBlockView'
 import { Button, Icon, IconButton, NumberField, Segmented, Select, Spinner, StatusChip, TextField, Toggle } from './ui'
 
 const GRIDS = [
@@ -32,15 +33,27 @@ const STEPS_T = [
   { value: '600', label: '600', title: 'At most 600 field time steps (slower)' },
 ] as const
 type StepsKey = (typeof STEPS_T)[number]['value']
+/** Transient 3D block: one 3D solve per field step, so a smaller budget and at most 200 steps */
+const GRIDS_3D_T = [
+  { value: '20000', label: '20k', title: 'About 20,000 cells (default for transient 3D)' },
+  { value: '60000', label: '60k', title: 'About 60,000 cells (slower: one 3D solve per time step)' },
+] as const
+type Grid3TKey = (typeof GRIDS_3D_T)[number]['value']
+const STEPS_3D = [
+  { value: '50', label: '50', title: 'At most 50 field time steps' },
+  { value: '100', label: '100', title: 'At most 100 field time steps' },
+  { value: '200', label: '200', title: 'At most 200 field time steps (the 3D limit)' },
+] as const
+type Steps3Key = (typeof STEPS_3D)[number]['value']
 type Analysis = 'steady' | 'transient'
 
 type LayerRow = LayerSpec & { key: number }
 let layerKey = 0
 /** Typical conductivities; the thickness comes from the package drawing and is always editable. */
 const LAYER_PRESETS: { value: string; label: string; layer: LayerSpec }[] = [
-  { value: 'cu', label: 'Copper tab / lead frame · k 390', layer: { name: 'Copper tab', thickness_m: 1e-3, k_w_mk: 390 } },
+  { value: 'cu', label: 'Copper tab / lead frame · k 390', layer: { name: 'Copper tab', thickness_m: 1e-3, k_w_mk: 390, rho_cp_j_m3k: 3.45e6 } },
   { value: 'attach', label: 'Solder die attach · k 50', layer: { name: 'Die attach', thickness_m: 5e-5, k_w_mk: 50 } },
-  { value: 'die', label: 'Silicon die (heated) · k 148', layer: { name: 'Silicon die', thickness_m: 3e-4, k_w_mk: 148, heated: true } },
+  { value: 'die', label: 'Silicon die (heated) · k 148', layer: { name: 'Silicon die', thickness_m: 3e-4, k_w_mk: 148, heated: true, rho_cp_j_m3k: 1.63e6 } },
   { value: 'custom', label: 'Custom layer', layer: { name: 'Layer', thickness_m: 5e-4, k_w_mk: 1 } },
 ]
 const AXIS_OF: Record<string, 'x' | 'y' | 'z'> = { left: 'x', right: 'x', front: 'y', back: 'y', bottom: 'z', top: 'z' }
@@ -94,6 +107,8 @@ export function SpatialPanel() {
   const [analysisPick, setAnalysis] = useState<Analysis>(spatial?.request?.analysis ?? 'steady')
   const [gridT, setGridT] = useState<GridTKey>(spatial?.request?.analysis === 'transient' && GRIDS_T.some((g) => g.value === String(spatial.request!.cells_long)) ? String(spatial.request!.cells_long) as GridTKey : '60')
   const [stepsT, setStepsT] = useState<StepsKey>(STEPS_T.some((g) => g.value === String(spatial?.request?.field_steps)) ? String(spatial!.request!.field_steps) as StepsKey : '300')
+  const [grid3T, setGrid3T] = useState<Grid3TKey>(spatial?.request?.analysis === 'transient' && GRIDS_3D_T.some((g) => g.value === String(spatial.request!.max_cells)) ? String(spatial.request!.max_cells) as Grid3TKey : '20000')
+  const [steps3, setSteps3] = useState<Steps3Key>(STEPS_3D.some((g) => g.value === String(spatial?.request?.field_steps)) ? String(spatial!.request!.field_steps) as Steps3Key : '200')
 
   useEffect(() => {
     let live = true
@@ -112,7 +127,7 @@ export function SpatialPanel() {
   const f = spatial?.result.status === 'converged' ? spatial.result : null
   const tgt0 = targets?.find((t) => t.ref === target)
   const tgt = tgt0 && { ...tgt0, model: tgt0.model ?? 'plate', models: tgt0.models ?? [tgt0.model ?? 'plate'] }
-  const canTransient = !!tgt?.models.includes('plate') // boards, plates and heat-sink bases
+  const canTransient = tgt?.kind === 'component' || !!tgt?.models.includes('plate') // boards, plates, heat-sink bases, 3D blocks
   const analysis: Analysis = canTransient ? analysisPick : 'steady'
   const isT = analysis === 'transient'
   const steadyOk = steady?.result.status === 'converged'
@@ -128,7 +143,7 @@ export function SpatialPanel() {
     return lib.find((m) => m.id === matId) ?? null
   }, [tgt0, project])
 
-  const model: SpatialModel = isT ? 'plate' : tgt && modelPick && tgt.models.includes(modelPick) ? modelPick : tgt?.model ?? 'plate'
+  const model: SpatialModel = tgt && modelPick && tgt.models.includes(modelPick) ? modelPick : tgt?.model ?? 'plate'
   const comp = tgt?.kind === 'component' ? project.components.find((c) => `component:${c.id}` === tgt.ref) : undefined
   const needsHeatInput = model === 'block' && !!comp && comp.power_w > 0
   const heatInputRequired = needsHeatInput && comp?.junction_to_case_k_w != null
@@ -150,7 +165,9 @@ export function SpatialPanel() {
           options={(targets ?? []).map((t) => ({ value: t.ref, label: `${t.name} · ${fmt(t.thickness_m * 1e3, 2)} mm${t.model === 'block' ? ' · 3D' : ''}`, group: t.kind === 'component' ? 'Components' : 'Heat-sink bases' }))} onChange={pickTarget} />
         <div className="min-w-0">
           <div className="mb-1 text-xs text-fg-muted">{model === 'block' ? 'Grid (cells)' : 'Grid'}</div>
-          {model === 'block'
+          {model === 'block' && isT
+            ? <Segmented ariaLabel="Grid size in cells" size="sm" value={grid3T} onChange={setGrid3T} options={GRIDS_3D_T.map((g) => ({ ...g }))} />
+            : model === 'block'
             ? <Segmented ariaLabel="Grid size in cells" size="sm" value={grid3} onChange={setGrid3} options={GRIDS_3D.map((g) => ({ ...g }))} />
             : isT ? <Segmented ariaLabel="Grid resolution" size="sm" value={gridT} onChange={setGridT} options={GRIDS_T.map((g) => ({ ...g }))} />
             : <Segmented ariaLabel="Grid resolution" size="sm" value={grid} onChange={setGrid} options={GRIDS.map((g) => ({ ...g }))} />}
@@ -174,12 +191,14 @@ export function SpatialPanel() {
                   { value: 'transient', label: 'Transient', title: 'Field over time, stepped with the current transient run' }]} />
             </div>
           )}
-          {isT ? (
+          {isT && (
             <div className="min-w-0">
               <div className="mb-1 text-xs text-fg-muted">Time steps (max)</div>
-              <Segmented ariaLabel="Most field time steps" size="sm" value={stepsT} onChange={setStepsT} options={STEPS_T.map((g) => ({ ...g }))} />
+              {model === 'block'
+                ? <Segmented ariaLabel="Most field time steps" size="sm" value={steps3} onChange={setSteps3} options={STEPS_3D.map((g) => ({ ...g }))} />
+                : <Segmented ariaLabel="Most field time steps" size="sm" value={stepsT} onChange={setStepsT} options={STEPS_T.map((g) => ({ ...g }))} />}
             </div>
-          ) : (
+          )}
           <div className="min-w-0">
             <div className="mb-1 text-xs text-fg-muted">Model</div>
             {tgt.models.length > 1 ? (
@@ -188,7 +207,6 @@ export function SpatialPanel() {
                   { value: 'block', label: '3D block', title: 'Full 3D conduction, including through the thickness' }]} />
             ) : <div className="flex h-7 items-center text-xs text-fg-subtle" title={model === 'block' ? 'Thickness is more than 25 % of the smaller in-plane side: a 2D plate does not apply' : 'Thin part: in-plane conduction'}>{model === 'block' ? '3D block' : '2D plate'}</div>}
           </div>
-          )}
           {needsHeatInput && (
             <Select label={heatInputRequired ? 'Heat enters through (required)' : 'Heat enters through'} value={hi ?? ''} disabled={busy}
               options={[...(hi === null ? [{ value: '' as const, label: 'Choose…' }] : []), ...HEAT_INPUTS]} onChange={(v) => setHeatInput(v)} />
@@ -197,15 +215,18 @@ export function SpatialPanel() {
       )}
       {model === 'block' && faceInput && (
         <LayerStack face={hi!} layers={layers} onChange={setLayers} depth={stackDepth!} total={stackTotal} error={layerError}
-          areaFrac={areaFrac} onAreaFrac={setAreaFrac} disabled={busy} />
+          areaFrac={areaFrac} onAreaFrac={setAreaFrac} disabled={busy} showCapacity={isT} />
       )}
       <div className="grid grid-cols-1 gap-2 @lg:grid-cols-[minmax(0,1fr)_auto] @lg:items-end">
         <NumberField label={model === 'block' ? (useLayers.length ? 'Body k (beyond the layers)' : 'Conductivity k') : 'In-plane k'} unit={U.kWmK} value={kOverride} allowEmpty min={0} minExclusive digits={4}
           placeholder={materialK ? `material ${fmtSig(materialK.conductivity_w_mk, 3)}` : 'material value'}
           onCommit={setKOverride} disabled={busy} />
         <Button variant="primary" icon={<Icon.Play size={12} />} loading={busy} disabled={!!blockReason || !!missingInput || !target || busy}
-          title={blockReason ?? missingInput ?? (isT ? (mode === 'two_way' ? 'Solve the 2D field over the transient run and iterate the coupling (a few field runs; tens of seconds)' : 'Solve the 2D field over the transient run (one solve per time step; several seconds)') : `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`)}
-          onClick={() => runSpatial(isT
+          title={blockReason ?? missingInput ?? (isT ? (mode === 'two_way' ? 'Solve the 2D field over the transient run and iterate the coupling (a few field runs; tens of seconds)' : `Solve the ${model === 'block' ? '3D' : '2D'} field over the transient run (one solve per time step; ${model === 'block' ? 'up to a minute' : 'several seconds'})`) : `Solve the ${model === 'block' ? '3D' : '2D'} temperature field of the selected part`)}
+          onClick={() => runSpatial(isT && model === 'block'
+            ? { target, cells_long: 400, max_cells: Number(grid3T), k_inplane_w_mk: kOverride, coupling: 'one_way', model, heat_input: hi,
+                layers: useLayers.map(({ key: _k, ...l }) => l), heat_area_fraction: faceInput ? areaFrac : 1, analysis: 'transient', field_steps: Number(steps3) }
+            : isT
             ? { target, cells_long: Number(gridT), k_inplane_w_mk: kOverride, coupling: mode, model: 'plate', analysis: 'transient', field_steps: Number(stepsT) }
             : model === 'block'
             ? { target, cells_long: 400, max_cells: Number(grid3), k_inplane_w_mk: kOverride, coupling: 'one_way', model, heat_input: hi,
@@ -253,10 +274,12 @@ export function SpatialPanel() {
         {error && <p className="rounded-xs border border-danger/40 px-2.5 py-1.5 text-xs text-danger" role="alert">{error}</p>}
         {notice && !busy && <p className="text-xs text-fg-muted" role="status">{notice}</p>}
         {job && <SolveProgress job={job} onCancel={cancelSpatial} />}
-        {busy && !job && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? 'Preparing the transient field…' : 'Solving the field…'}</div>}
+        {busy && !job && !f && <div className="flex h-40 items-center justify-center gap-2 text-xs text-fg-muted"><Spinner />{isT ? `Preparing the transient ${model === 'block' ? '3D ' : ''}field…` : 'Solving the field…'}</div>}
         {!f && !busy && !error && !blockReason && (
           <p className="text-xs text-fg-muted">{isT
-            ? 'Solves the 2D field of the part over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.'
+            ? (model === 'block'
+              ? 'Solves the 3D field of the part over time, stepping with the transient run (at most 200 steps): at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the part peaks inside, and how a heated die layer compares with the lumped junction.'
+              : 'Solves the 2D field of the part over time, stepping with the transient run: at every step it takes that step\'s heat flows, temperatures, surface coefficients and power. Shows when and where the plate peaks, and how far it departs from the lumped curve.')
             : 'Solves steady conduction inside the part on a finite-volume grid (2D for thin plates, 3D for thick parts), using the heat flows, temperatures and surface coefficients of the current steady run as boundary conditions. Shows hot spots, gradients and the spreading resistance the lumped model leaves out.'}</p>
         )}
         {f && (
@@ -273,10 +296,10 @@ export function SpatialPanel() {
                 <span className="ml-auto"><Toggle label="Show on canvas" checked={fieldOverlay} onChange={setFieldOverlay} disabled={fieldStale} /></span>
               )}
             </div>
-            {f.analysis === 'transient' ? <>
+            {f.analysis === 'transient' ? (f.model === 'block' && f.slices ? <TransientBlockView f={f} /> : <>
               <TransientView f={f} />
               {transientCoupling(f) && <CoupledPeaks f={f} c={transientCoupling(f)!} />}
-            </> : <>
+            </>) : <>
               {f.model === 'block' && f.slices ? <BlockViews f={f} /> : <FieldMap f={f} />}
               {f.coupling?.mode === 'two_way' && <CoupledTemps f={f} />}
               <FieldStats f={f} />
@@ -399,7 +422,7 @@ function CoupledPeaks({ f, c }: { f: SpatialResult; c: TransientCoupling }) {
   )
 }
 
-function TimeBadge({ f }: { f: SpatialResult }) {
+export function TimeBadge({ f }: { f: SpatialResult }) {
   const e = f.time_convergence?.estimated_error_k
   if (e == null) return null
   const ok = e <= 0.5
@@ -421,7 +444,7 @@ function stepsText(t: NonNullable<SpatialResult['time']>): string {
 }
 
 /** Time unit for a run: seconds up to 10 min, then minutes, then hours. */
-function timeUnit(duration: number): { unit: string; k: number; digits: number } {
+export function timeUnit(duration: number): { unit: string; k: number; digits: number } {
   if (duration <= 600) return { unit: 's', k: 1, digits: 0 }
   if (duration <= 7200) return { unit: 'min', k: 60, digits: 1 }
   return { unit: 'h', k: 3600, digits: 2 }
@@ -429,9 +452,9 @@ function timeUnit(duration: number): { unit: string; k: number; digits: number }
 
 /** Stored frames as plain fields (decodes the compact u16-base64 encoding). */
 function useFrames(f: SpatialResult): { time_s: number; temperature_k: Field }[] {
-  return useMemo(() => (f.frames ?? []).map((fr) => 'q' in fr
-    ? { time_s: fr.time_s, temperature_k: decodeFrame(fr, f.cells[0], f.cells[1]) }
-    : fr), [f.frames, f.cells])
+  return useMemo(() => (f.frames ?? []).map((fr) => fr.q !== undefined && fr.lo_k !== undefined && fr.scale_k !== undefined
+    ? { time_s: fr.time_s, temperature_k: decodeFrame({ time_s: fr.time_s, lo_k: fr.lo_k, scale_k: fr.scale_k, q: fr.q }, f.cells[0], f.cells[1]) }
+    : { time_s: fr.time_s, temperature_k: fr.temperature_k ?? [] }), [f.frames, f.cells])
 }
 
 function TransientView({ f }: { f: SpatialResult }) {
@@ -457,14 +480,14 @@ function TransientView({ f }: { f: SpatialResult }) {
   const view = useMemo<SpatialResult | null>(() => {
     if (!fr) return null
     let best = -Infinity, bi = 0, bj = 0
-    fr.temperature_k.forEach((row, j) => row.forEach((v, i) => { if (v !== null && v > best) { best = v; bi = i; bj = j } }))
-    return { ...f, temperature_k: fr.temperature_k,
+    ;(fr.temperature_k ?? []).forEach((row, j) => row.forEach((v, i) => { if (v !== null && v > best) { best = v; bi = i; bj = j } }))
+    return { ...f, temperature_k: fr.temperature_k ?? [],
       stats: { ...f.stats, min_k: lo, max_k: hi, hotspot_m: [f.origin_m[0] + f.x_m[bi], f.origin_m[1] + f.y_m[bj]] } }
   }, [f, fr, lo, hi])
   if (!fr || !view) return <p className="text-xs text-fg-muted">No frames in this result.</p>
   const times = f.times_s ?? []
   const nearest = (t: number) => frames.reduce((b, x, k) => (Math.abs(x.time_s - t) < Math.abs(frames[b].time_s - t) ? k : b), 0)
-  const frMax = Math.max(...fr.temperature_k.flat().filter((v): v is number => v !== null))
+  const frMax = Math.max(...(fr.temperature_k ?? []).flat().filter((v): v is number => v !== null))
   const items: [string, string][] = [
     ['Peak max', `${degC(s.max_k)} °C at ${tfmt(s.peak_time_s)}`],
     ['Lumped at peak', `${degC(s.lumped_temperature_k)} °C (plate mean ${s.mean_k - s.lumped_temperature_k >= 0 ? '+' : ''}${fmt(s.mean_k - s.lumped_temperature_k, 2)} K)`],
@@ -583,10 +606,13 @@ function FieldStats({ f }: { f: SpatialResult }) {
 }
 
 // ---------------------------------------------------------------------------------------
-function LayerStack({ face, layers, onChange, depth, total, error, areaFrac, onAreaFrac, disabled }: {
+function LayerStack({ face, layers, onChange, depth, total, error, areaFrac, onAreaFrac, disabled, showCapacity = false }: {
   face: HeatInput; layers: LayerRow[]; onChange: (l: LayerRow[]) => void; depth: number; total: number; error: string | null
   areaFrac: number; onAreaFrac: (v: number) => void; disabled?: boolean
+  /** transient: per-layer volumetric heat capacity (empty = the component material's) */
+  showCapacity?: boolean
 }) {
+  const cols = showCapacity ? 'grid-cols-[minmax(0,1fr)_84px_84px_96px_60px_28px]' : 'grid-cols-[minmax(0,1fr)_84px_84px_60px_28px]'
   const set = (key: number, patch: Partial<LayerSpec>) => onChange(layers.map((l) => (l.key === key ? { ...l, ...patch } : patch.heated ? { ...l, heated: false } : l)))
   const add = (v: string) => {
     const p = LAYER_PRESETS.find((x) => x.value === v)
@@ -600,17 +626,22 @@ function LayerStack({ face, layers, onChange, depth, total, error, areaFrac, onA
       <legend className="px-1 text-xs text-fg-muted">Internal layers · from the {face} face inward</legend>
       {layers.length > 0 ? (
         <div role="table" aria-label="Internal layers" className="space-y-1.5">
-          <div role="row" className="grid grid-cols-[minmax(0,1fr)_84px_84px_60px_28px] gap-1.5 text-[11px] text-fg-subtle">
+          <div role="row" className={`grid ${cols} gap-1.5 text-[11px] text-fg-subtle`}>
             <span role="columnheader">Layer</span><span role="columnheader">Thickness</span><span role="columnheader">k</span>
+            {showCapacity && <span role="columnheader" title="Volumetric heat capacity ρ·c_p; empty: the component material's">ρc_p</span>}
             <span role="columnheader">Heat</span><span role="columnheader" className="sr-only">Remove</span>
           </div>
           {layers.map((l, i) => (
-            <div role="row" key={l.key} className="grid grid-cols-[minmax(0,1fr)_84px_84px_60px_28px] items-center gap-1.5">
+            <div role="row" key={l.key} className={`grid ${cols} items-center gap-1.5`}>
               <TextField ariaLabel={`Layer ${i + 1} name`} value={l.name} onCommit={(v) => set(l.key, { name: v })} />
               <NumberField inline ariaLabel={`${l.name} thickness`} unit={U.mm} value={l.thickness_m} min={0} minExclusive digits={4}
                 onCommit={(v) => v !== null && set(l.key, { thickness_m: v })} />
               <NumberField inline ariaLabel={`${l.name} conductivity`} unit={U.kWmK} value={l.k_w_mk} min={0} minExclusive digits={4}
                 onCommit={(v) => v !== null && set(l.key, { k_w_mk: v })} />
+              {showCapacity && (
+                <NumberField inline ariaLabel={`${l.name} volumetric heat capacity`} unit={U.MJm3K} value={l.rho_cp_j_m3k ?? null} allowEmpty
+                  min={0} minExclusive digits={3} placeholder="body" onCommit={(v) => set(l.key, { rho_cp_j_m3k: v })} />
+              )}
               <button type="button" aria-pressed={!!l.heated} onClick={() => set(l.key, { heated: !l.heated })}
                 title={l.heated ? 'The component power is generated in this layer (die). Click to clear.' : 'Generate the component power in this layer (die)'}
                 className={`h-7 w-full rounded-xs border px-2 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${l.heated ? 'border-warn/50 bg-warn/10 text-warn' : 'border-line-strong text-fg-muted hover:bg-panel-2 hover:text-fg'}`}>
@@ -632,7 +663,7 @@ function LayerStack({ face, layers, onChange, depth, total, error, areaFrac, onA
         <NumberField label="Heated area" unit={U.pct} value={areaFrac} min={1} max={100} digits={3}
           hint="Centred patch, same aspect ratio as the face" onCommit={(v) => onAreaFrac(v === null ? 1 : v)} />
       </div>
-      <p className="mt-1.5 text-[11px] text-fg-subtle">Presets use typical conductivities; take thicknesses from the package drawing.</p>
+      <p className="mt-1.5 text-[11px] text-fg-subtle">Presets use typical conductivities; take thicknesses from the package drawing.{showCapacity ? ' Transient: layers without ρc_p take the component material\'s; the block total is scaled to the lumped heat capacity.' : ''}</p>
     </fieldset>
   )
 }
@@ -661,7 +692,7 @@ function BlockViews({ f }: { f: SpatialResult }) {
   )
 }
 
-function FieldMap({ f }: { f: SpatialResult }) {
+export function FieldMap({ f }: { f: SpatialResult }) {
   const [ref, W] = useWidth<HTMLDivElement>()
   const [probe, setProbe] = useState<{ i: number; j: number } | null>(null)
   const svgRef = useRef<SVGSVGElement>(null)

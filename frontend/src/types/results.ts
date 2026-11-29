@@ -212,7 +212,11 @@ export type SpatialModel = 'plate' | 'block'
 export type HeatInput = 'volume' | 'left' | 'right' | 'front' | 'back' | 'top' | 'bottom'
 export type BlockFace = 'xmin' | 'xmax' | 'ymin' | 'ymax' | 'zmin' | 'zmax'
 /** Internal layer of a 3D block, stacked from the heat-input face inward */
-export interface LayerSpec { name: string; thickness_m: number; k_w_mk: number; heated?: boolean }
+export interface LayerSpec {
+  name: string; thickness_m: number; k_w_mk: number; heated?: boolean
+  /** transient 3D: volumetric heat capacity (J/m³K); absent or null = the component material's */
+  rho_cp_j_m3k?: number | null
+}
 export interface SpatialTarget {
   ref: string; name: string; kind: 'component' | 'heatsink'; thickness_m: number; cutouts?: number
   /** default model, and the models that apply (plate only when the part is thin) */
@@ -264,7 +268,9 @@ export interface SpatialResult {
   layers?: LayerSpec[]
   heat_area_fraction?: number
   /** heated (die) layer: temperatures, and the lumped junction for comparison */
-  heated_layer?: { name: string; max_k: number; mean_k: number; lumped_junction_k: number | null } | null
+  heated_layer?: { name: string; max_k: number; mean_k: number; lumped_junction_k: number | null
+    /** transient: time of the heated-layer peak and of the lumped junction peak */
+    peak_time_s?: number; final_max_k?: number; lumped_junction_peak_time_s?: number | null } | null
   status: 'converged' | 'failed'
   target: string
   name: string
@@ -299,15 +305,24 @@ export interface SpatialResult {
    * TransientFootprint (read them through transientFootprints) */
   analysis?: 'steady' | 'transient'
   time?: { duration_s: number; lumped_step_s: number; field_step_s: number; field_steps: number; lumped_steps: number
-    /** adaptive steps around schedule events (absent on older results) */
-    field_step_min_s?: number; field_step_max_s?: number; adaptive?: boolean; events_s?: number[] }
+    /** adaptive steps around schedule events (absent on older results and 3D blocks) */
+    field_step_min_s?: number; field_step_max_s?: number; adaptive?: boolean; events_s?: number[]; max_field_steps?: number }
   times_s?: number[]
-  series?: { max_k: number[]; mean_k: number[]; min_k: number[]; lumped_k: number[]; power_w: number[] }
-  /** 'u16-base64': frames are EncodedFrame (decode with lib/field decodeFrame); absent: plain frames */
+  series?: { max_k: number[]; mean_k: number[]; min_k: number[]; lumped_k: number[]; power_w: number[]
+    /** transient block with a heated layer: its maximum; lumped junction node (when R_jc is given) */
+    heated_max_k?: number[]; junction_k?: number[] }
+  /** 'u16-base64' (2D plate): frames are EncodedFrame (decode with lib/field decodeFrame); absent: plain frames.
+   * 3D block frames carry `slices` (top / mid / bottom layers and the sections through the peak hot spot). */
   frames_encoding?: 'u16-base64'
-  frames?: ({ time_s: number; temperature_k: (number | null)[][] } | { time_s: number; lo_k: number; scale_k: number; q: string })[]
+  frames?: TransientFrame[]
+  /** transient block: linear-solver work */
+  solver?: { mean_cg_iterations: number | null; max_cg_iterations: number | null; solve_s: number }
+  elapsed_s?: number
   time_convergence?: { compared_step_s: number; compared_step_min_s?: number | null; estimated_error_k: number | null; at_time_s?: number | null }
 }
+
+export type TransientFrame = { time_s: number; temperature_k?: (number | null)[][]; slices?: Record<SpatialSlice['id'], number[][]>
+  lo_k?: number; scale_k?: number; q?: string }
 
 /** Extra statistics of a transient field (on `stats`). */
 export interface TransientFieldStats {

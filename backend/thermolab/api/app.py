@@ -19,6 +19,7 @@ from ..engine.enclosure import validate
 from ..engine.runner import ENGINE_VERSION, airflow_analysis, input_hash, run_steady, run_transient
 from ..engine.spatial import SpatialError, coupled_spatial_analysis, spatial_analysis, spatial_targets
 from ..engine.spatial_coupled import coupled_transient_spatial_analysis
+from ..engine.spatial3d_transient import MAX_FIELD_STEPS_3D, transient_block_analysis
 from ..engine.spatial_transient import transient_spatial_analysis
 from ..materials import LIBRARY
 from ..model import Enclosure, Environment, Project, Vec3, new_id
@@ -225,6 +226,7 @@ class LayerSpec(BaseModel):
     thickness_m: float = Field(gt=0)
     k_w_mk: float = Field(gt=0)
     heated: bool = False
+    rho_cp_j_m3k: float | None = Field(None, gt=0)  # transient 3D: volumetric heat capacity (default: the body's)
 
 
 class SpatialRequest(BaseModel):
@@ -295,8 +297,9 @@ async def create_spatial_run(pid: str, body: SpatialRequest):
 
 def _transient_base(pid: str, p, body: SpatialRequest) -> tuple[dict, str]:
     """Checks shared by the synchronous and the job endpoints (409 / 422 before any solving): the latest
-    transient run must be converged and current, and the request must describe a 2D plate field of a board,
-    plate or heat-sink base (two-way coupling for boards and plates)."""
+    transient run must be converged and current, and the request must describe a 2D plate field of a board, plate
+    or heat-sink base (two-way coupling for boards and plates) or a 3D block field (one-way, at most
+    MAX_FIELD_STEPS_3D field steps, a cell budget of at most 60k, default 20k)."""
     base = next((r for r in store.list_runs(pid) if r["type"] == "transient"), None)
     if base is None or base["result"]["status"] != "converged":
         raise HTTPException(409, "Run a converged transient analysis first; the transient field follows it step by "
@@ -305,22 +308,42 @@ def _transient_base(pid: str, p, body: SpatialRequest) -> tuple[dict, str]:
     if base["input_hash"] != h:
         raise HTTPException(409, "The latest transient run is out of date with the saved project. Re-run the "
                                  "transient analysis first.")
-    if body.model == "block" or body.layers or body.heat_area_fraction < 1:
-        raise HTTPException(422, "transient fields use the 2D plate model; the 3D block model, internal layers and a "
-                                 "heated patch are available for steady fields only")
     tg = next((t for t in spatial_targets(p) if t["ref"] == body.target), None)  # the engine re-checks these
     if tg is None:
         raise HTTPException(422, f"unknown spatial target '{body.target}'")
-    if "plate" not in tg["models"]:
-        raise HTTPException(422, f"{tg['name']}: transient fields use the 2D plate model (boards, plates and heat-sink "
-                                 "bases); this part is modelled as a 3D block only")
-    if body.coupling == "two_way" and not body.target.startswith("component:"):
-        raise HTTPException(422, "two-way coupling applies to boards and plates; a heat-sink base already carries a "
-                                 "spreading resistance in the network")
+    model = _transient_model(p, body)
+    if model == "block":
+        if body.coupling == "two_way":
+            raise HTTPException(422, "two-way coupling applies to 2D board and plate fields; 3D block transients are "
+                                     "one-way")
+        comp = next((c for c in p.components if f"component:{c.id}" == body.target), None)
+        if comp is not None and comp.power_w > 0 and comp.junction_to_case_k_w is not None and body.heat_input is None:
+            raise HTTPException(422, f"{comp.name}: choose the face its heat enters through (heat_input); the part has "
+                                     "a junction-to-case resistance, so a volumetric default would overstate the rise")
+    else:
+        if body.layers or body.heat_area_fraction < 1:
+            raise HTTPException(422, "internal layers and a heated patch apply to the 3D block model")
+        if "plate" not in tg["models"]:
+            raise HTTPException(422, f"{tg['name']}: the 2D plate model does not apply; use the 3D block model")
+        if body.coupling == "two_way" and not body.target.startswith("component:"):
+            raise HTTPException(422, "two-way coupling applies to boards and plates; a heat-sink base already carries a "
+                                     "spreading resistance in the network")
     return base, h
 
 
+def _transient_model(p, body: SpatialRequest) -> str:
+    if body.model != "auto":
+        return body.model
+    tg = next((t for t in spatial_targets(p) if t["ref"] == body.target), None)
+    return (tg.get("model") or "plate") if tg else "plate"
+
+
 def _solve_transient_field(p, body: SpatialRequest, base: dict, progress=None, should_cancel=None) -> dict:
+    if _transient_model(p, body) == "block":  # same heat-input / layer validation as the steady block model
+        return transient_block_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk, body.heat_input,
+                                        [ly.model_dump() for ly in body.layers], body.heat_area_fraction,
+                                        body.max_cells, min(body.field_steps, MAX_FIELD_STEPS_3D),
+                                        progress=progress, should_cancel=should_cancel)
     if body.coupling == "two_way":
         return coupled_transient_spatial_analysis(p, body.target, body.cells_long, body.k_inplane_w_mk,
                                                   body.field_steps, base["result"], progress=progress,
@@ -333,7 +356,8 @@ def _store_transient_spatial(pid: str, p, body: SpatialRequest, base: dict, h: s
     result["base_run_id"] = base["id"]
     result["input_hash"] = h
     result.setdefault("coupling", {"mode": "one_way"})
-    result["summary"] = {"target": result["target"], "name": result["name"], "model": "plate", "analysis": "transient",
+    result["summary"] = {"target": result["target"], "name": result["name"], "model": result.get("model", "plate"),
+                         "analysis": "transient",
                          "coupling": result["coupling"]["mode"], "max_temperature_k": result["stats"]["max_k"],
                          "peak_time_s": result["stats"]["peak_time_s"], "cells": result["cells"]}
     existing = store.list_runs(pid)
