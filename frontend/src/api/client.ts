@@ -67,10 +67,12 @@ export const api = {
     req<{ job_id: string; status: SpatialJob['status'] }>('POST', `/api/projects/${id}/spatial/jobs`, body),
   getSpatialJob: (id: string, jobId: string) => req<SpatialJob>('GET', `/api/projects/${id}/spatial/jobs/${jobId}`),
   cancelSpatialJob: (id: string, jobId: string) => req<SpatialJob>('DELETE', `/api/projects/${id}/spatial/jobs/${jobId}`),
-  reportUrl: (id: string, runId: string, transientId?: string, spatialId?: string) => {
+  /** spatialId: a steady field solved from runId; transientSpatialId: a transient field solved from transientId. */
+  reportUrl: (id: string, runId: string, transientId?: string, spatialId?: string, transientSpatialId?: string) => {
     const q = new URLSearchParams()
     if (transientId) q.set('transient', transientId)
     if (spatialId) q.set('spatial', spatialId)
+    if (transientId && transientSpatialId) q.set('transient_spatial', transientSpatialId)
     const s = q.toString()
     return `/api/projects/${id}/runs/${runId}/report${s ? `?${s}` : ''}`
   },

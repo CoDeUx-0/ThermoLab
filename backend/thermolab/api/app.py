@@ -396,15 +396,32 @@ async def solve_document(project: Project):
 
 
 @app.get("/api/projects/{pid}/runs/{rid}/report", response_class=HTMLResponse)
-def report(pid: str, rid: str, transient: str | None = None, spatial: str | None = None):
+def report(pid: str, rid: str, transient: str | None = None, spatial: str | None = None,
+           transient_spatial: str | None = None):
+    """Steady run report. Optional: `transient` (a transient run), `spatial` (a steady field solved from this
+    steady run; silently omitted otherwise) and `transient_spatial` (a transient field solved from the
+    `transient` run; requires `transient`, 400 when it does not match)."""
     r = store.get_run(pid, rid)
     if r is None:
         raise HTTPException(404, "Run not found")
     if r["type"] != "steady":
         raise HTTPException(400, "Reports are generated from a steady run; pass transient and spatial runs as "
-                                 "the 'transient' and 'spatial' parameters.")
+                                 "the 'transient', 'spatial' and 'transient_spatial' parameters.")
     tr = store.get_run(pid, transient) if transient else None
     sr = store.get_run(pid, spatial) if spatial else None
     if sr is not None and (sr["type"] != "spatial" or sr.get("base_run_id") != r["id"]):
         sr = None  # only include a field that was computed from this steady run
-    return render_report(r, tr, sr)
+    tsr = None
+    if transient_spatial:
+        if not transient:
+            raise HTTPException(400, "'transient_spatial' requires the 'transient' run the field was solved from.")
+        if tr is None or tr["type"] != "transient":
+            raise HTTPException(400, f"'transient' must be a transient run of this project; '{transient}' is not.")
+        tsr = store.get_run(pid, transient_spatial)
+        if tsr is None or tsr["type"] != "spatial" or tsr["result"].get("analysis") != "transient":
+            raise HTTPException(400, f"'transient_spatial' must be a transient spatial field run; "
+                                     f"'{transient_spatial}' is not.")
+        if tsr.get("base_run_id") != tr["id"]:
+            raise HTTPException(400, f"Transient field '{transient_spatial}' was solved from transient run "
+                                     f"'{tsr.get('base_run_id')}', not from '{tr['id']}'.")
+    return render_report(r, tr, sr, tsr)
