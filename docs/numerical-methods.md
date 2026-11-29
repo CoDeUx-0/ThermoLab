@@ -154,14 +154,23 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 - Heat capacity is ρ c_p t per unit area, scaled so the plate total equals the lumped node capacitance. The initial field is uniform at the lumped initial temperature.
 - Each footprint's coupling (imposed heat flow vs held temperature) is decided per step, since the direction of heat flow can change during a run.
 
-**Long runs.** The field steps every m lumped steps, with m chosen so there are at most 150 / 300 / 600 field steps (user choice), and the boundary data taken at the end of each field step. With m = 1 and k → ∞ the field reproduces the lumped history exactly.
+**Long runs.** The base field step is m lumped steps, with m chosen so a uniform run would take at most 150 / 300 / 600 field steps (user choice), and the boundary data taken at the end of each field step. With m = 1 and k → ∞ the field reproduces the lumped history exactly.
+
+**Adaptive steps around schedule events.** A coarse step that straddles a power or fan change smears it (demo: 2.19 K time-step error at m = 18). Events are t = 0 and every schedule time inside the run.
+
+- A field step always ends just before the first lumped step that sees the event.
+- After it the step is h = clamp(r·s, Δt, m Δt), with s the time since the event and r = 0.1, taken in equal pairs. It restarts at one lumped step and grows by about 1 + r per step back to m Δt.
+- Why proportional to s: the backward-Euler local error is ≈ h² T″/2, and a mode of time constant τ excited by a step ΔT gives T″ ≈ ΔT/τ² e^(−s/τ). With h = r s the local error is ≤ 0.54 r² ΔT for every τ, so one ramp covers the whole spectrum of plate and network time constants.
+- The total is capped at 2 × the field-step budget: r is doubled until it fits, else the run falls back to uniform steps (stated in the assumptions). The result reports the step count and the smallest and largest field step.
 
 **Error estimates, both reported.**
 
 - Grid: the same run on half the cells in each direction, at every step (Richardson, second order: difference / 3).
-- Time step: the same grid stepped at 2 m lumped steps. Backward Euler is first order, so the difference estimates the error of the finer run.
+- Time step: the same grid with consecutive field steps merged in pairs, the pairing restarting at each event. Because the fine steps come in equal pairs, each comparison step is exactly twice the steps it replaces. The two runs are compared at their common times (the ends of the merged steps). Backward Euler is first order, so the largest difference estimates the error of the finer run.
 
-**Outputs.** Up to 41 stored frames (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
+**Frame encoding.** Stored frames use `frames_encoding: "u16-base64"`: per frame `time_s`, `lo_k`, `scale_k` and `q`, the base64 of little-endian uint16 codes (row-major ny × nx, 65535 = removed cell), with value = lo_k + q·scale_k. One step is used for the whole run, its range / 65534 (at most 0.01 K), so a decoded value is within scale_k / 2. The peak-time field and all series stay plain JSON. On the demo board at 100 cells, the frames shrink from 2.98 MB to 0.81 MB and the whole result from 3.08 MB to 0.92 MB.
+
+**Outputs.** Up to 41 stored frames, evenly spaced in time (always including the peak), plate max / mean / min and the lumped temperature at every field step, per-footprint mean histories, the peak and its time and location, and the worst per-step energy balance.
 
 **Heat-sink bases.** The base problem is built per step by the same builder as the steady base model (`spatial._sink_problem`): the lumped mounting heat flow imposed over the contact footprint, the fin-array conductance η_o·h·A_t and the envelope radiation spread uniformly, user connections uniform. The lumped heat-sink node capacitance is ρ c_p V of base **and** fins. The base share (footprint × base thickness / solid volume; 45 % for the demo CPU sink) is uniform ρ c_p t per unit area. The fins' share is spread over the base in proportion to the fin-side conductance field (the first load), i.e. fin metal is stored where the fins exchange heat; with the unresolved, uniform fin array this is uniform too. This takes the fin metal at the local base temperature and so neglects the delay of heat travelling up the fins. The total equals the lumped capacitance, so k → ∞ reproduces the lumped heat-sink history (tested for the CPU sink and the wall sink). Two-way coupling does not apply: the base already carries the Lee et al. spreading resistance in the network.
 
@@ -173,7 +182,7 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 
 The corrected component peaks (and their times) come from the lumped transient with the converged resistances (`run_transient(project, extra_resistance)`), and are compared per component with the stored transient run, with limit status on the component's limit basis. The stored run is not modified. On the demo (one hour, fan off at 30 min, 60 cells, 300 field steps) the iteration converges in 3 rounds (last change 0.3 %): R = 3.54 K/W under the CPU and 7.66 K/W under the VRM (steady two-way: 3.47 and 8.00 K/W). CPU junction peak 131.1 → 153.5 °C (+22.4 K), VRM 125.6 → 148.0 °C (+22.4 K), board −5.5 K; all peaks at the end of the run. A constant R cannot represent the early, storage-dominated part of the response exactly; the fit is weighted towards the high-heat periods that set the peaks. Each round is a full transient field run (about 13 s on the demo).
 
-**Not covered.** 3D blocks remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields are not yet in the HTML report.
+**Not covered.** 3D blocks remain steady-only. k(T) is evaluated at the previous step (one linear solve per step). Transient fields of boards and plates are in the HTML report (section 9e).
 
 ## 3. Validation (`backend/tests/test_fv2d.py`, `test_spatial.py`, `test_fv3d.py`, `test_spatial3d.py`, `test_cutouts.py`, `test_spatial_transient.py`, `test_spatial_transient_sink_coupled.py`)
 
@@ -220,6 +229,8 @@ The corrected component peaks (and their times) come from the lumped transient w
 | Transient sink base run to steady state | Steady base field | Within 5e-5 K (CPU sink), 3e-5 K (wall sink); energy balance < 1e-10 |
 | Two-way transient, k → ∞ | No correction | Added R < 1e-3 K/W, all peak changes < 0.01 K |
 | Two-way transient on the demo | Fixed point within 1 % | Converges (3 rounds at 60 cells); CPU peak rises (+22.4 K) with positive spreading resistance, board node cools |
+| Adaptive field steps, demo (90 min, 12 → 4 W CPU step at 45 min, m = 18) | Estimated time-step error, uniform vs adaptive steps | CPU 2.19 → 0.36 K (6.0×), board 1.89 → 0.42 K (4.5×); 300 → 374 field steps; energy balance < 1e-8 (test: ≥ 4×) |
+| Encoded frames (u16-base64) | Plain peak-time field | Within the stated step / 2 (≤ 0.005 K), removed cells preserved |
 
 ## 4. Integration study: FEA and CFD engines
 

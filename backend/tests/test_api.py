@@ -1,5 +1,6 @@
 """API integration: project lifecycle, runs, reproducibility, report."""
 
+import base64
 import importlib
 import os
 import re
@@ -207,7 +208,8 @@ def test_transient_spatial_run_requires_current_transient_run(client):
     r = run["result"]
     assert run["base_run_id"] == tr["id"] and r["analysis"] == "transient"
     assert len(r["times_s"]) == r["time"]["field_steps"] + 1 == 31
-    assert len(r["frames"][0]["temperature_k"]) == r["cells"][1]
+    assert r["frames_encoding"] == "u16-base64"
+    assert len(base64.b64decode(r["frames"][0]["q"])) == 2 * r["cells"][0] * r["cells"][1]
     assert r["summary"]["analysis"] == "transient"
     tw = client.post(f"/api/projects/{pid}/spatial", json={**body, "coupling": "two_way"})
     assert tw.status_code == 201

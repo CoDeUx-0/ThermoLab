@@ -3,6 +3,28 @@ import { thermalColor } from './thermal'
 /** Cell-centred 2D field helpers (rows = y from min to max, columns = x). null = cell cut out of the part. */
 export type Field = (number | null)[][]
 
+/** One stored frame of a transient field, encoded (frames_encoding "u16-base64"): value = lo_k + q·scale_k,
+ * q = little-endian uint16 codes in base64, row-major ny × nx; 65535 = removed cell. */
+export interface EncodedFrame { time_s: number; lo_k: number; scale_k: number; q: string }
+export const U16_NULL = 65535
+
+/** Decode one u16-base64 frame to a ny × nx field (null = removed cell). Throws if the size does not match. */
+export function decodeFrame(fr: EncodedFrame, nx: number, ny: number): Field {
+  const bin = atob(fr.q)
+  if (bin.length !== 2 * nx * ny) throw new Error(`frame at t = ${fr.time_s} s: ${bin.length} bytes, expected ${2 * nx * ny}`)
+  const out: Field = []
+  for (let j = 0; j < ny; j++) {
+    const row: (number | null)[] = new Array(nx)
+    for (let i = 0; i < nx; i++) {
+      const o = 2 * (j * nx + i)
+      const q = bin.charCodeAt(o) | (bin.charCodeAt(o + 1) << 8)
+      row[i] = q === U16_NULL ? null : fr.lo_k + q * fr.scale_k
+    }
+    out.push(row)
+  }
+  return out
+}
+
 /** RGBA image of the field, one pixel per cell, y up (row 0 at the bottom of the image). */
 export function fieldImageData(T: Field, lo: number, hi: number): ImageData {
   const ny = T.length, nx = T[0]?.length ?? 0

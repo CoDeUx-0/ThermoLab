@@ -298,11 +298,15 @@ export interface SpatialResult {
   /** absent = steady. Transient: `temperature_k` and `stats` describe the time of the peak; footprints are
    * TransientFootprint (read them through transientFootprints) */
   analysis?: 'steady' | 'transient'
-  time?: { duration_s: number; lumped_step_s: number; field_step_s: number; field_steps: number; lumped_steps: number }
+  time?: { duration_s: number; lumped_step_s: number; field_step_s: number; field_steps: number; lumped_steps: number
+    /** adaptive steps around schedule events (absent on older results) */
+    field_step_min_s?: number; field_step_max_s?: number; adaptive?: boolean; events_s?: number[] }
   times_s?: number[]
   series?: { max_k: number[]; mean_k: number[]; min_k: number[]; lumped_k: number[]; power_w: number[] }
-  frames?: { time_s: number; temperature_k: (number | null)[][] }[]
-  time_convergence?: { compared_step_s: number; estimated_error_k: number | null }
+  /** 'u16-base64': frames are EncodedFrame (decode with lib/field decodeFrame); absent: plain frames */
+  frames_encoding?: 'u16-base64'
+  frames?: ({ time_s: number; temperature_k: (number | null)[][] } | { time_s: number; lo_k: number; scale_k: number; q: string })[]
+  time_convergence?: { compared_step_s: number; compared_step_min_s?: number | null; estimated_error_k: number | null; at_time_s?: number | null }
 }
 
 /** Extra statistics of a transient field (on `stats`). */

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/client'
-import { fieldDataUrl, isolines } from '../lib/field'
+import { decodeFrame, fieldDataUrl, isolines, type Field } from '../lib/field'
 import { niceTicks, thermalColor } from '../lib/thermal'
 import { C0, U, degC, fmt, fmtDuration, fmtSig } from '../lib/units'
 import { useStale, useWS, type SpatialJobState } from '../store/workspace'
@@ -405,10 +405,19 @@ function TimeBadge({ f }: { f: SpatialResult }) {
   const ok = e <= 0.5
   return (
     <span className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-px text-[11px] tabular-nums ${ok ? 'border-ok/40 text-ok' : 'border-warn/40 text-warn'}`}
-      title={`Difference from the same field stepped at ${fmt(f.time_convergence!.compared_step_s, 0)} s (backward Euler is first order: the difference estimates the error)`}>
+      title={`Difference from the same field with each pair of time steps merged into one (steps up to ${fmt(f.time_convergence!.compared_step_s, 0)} s), compared at common times (backward Euler is first order: the difference estimates the error)`}>
       {ok ? <Icon.Check size={10} /> : <Icon.Warn size={10} />}time-step error ≈ {fmtSig(e, 2)} K
     </span>
   )
+}
+
+/** Field time steps: "N × h s", or "N, h_min–h_max s (adaptive)" when they vary around schedule events. */
+function stepsText(t: NonNullable<SpatialResult['time']>): string {
+  const d = (v: number) => fmt(v, v < 1 ? 2 : 0)
+  const lumped = t.field_step_s > t.lumped_step_s ? ` (lumped ${d(t.lumped_step_s)} s)` : ''
+  const lo = t.field_step_min_s ?? t.field_step_s, hi = t.field_step_max_s ?? t.field_step_s
+  if (t.adaptive && hi > lo) return `${t.field_steps}, ${d(lo)}–${d(hi)} s, finer after schedule changes${lumped}`
+  return `${t.field_steps} × ${d(t.field_step_s)} s${lumped}`
 }
 
 /** Time unit for a run: seconds up to 10 min, then minutes, then hours. */
@@ -418,8 +427,15 @@ function timeUnit(duration: number): { unit: string; k: number; digits: number }
   return { unit: 'h', k: 3600, digits: 2 }
 }
 
+/** Stored frames as plain fields (decodes the compact u16-base64 encoding). */
+function useFrames(f: SpatialResult): { time_s: number; temperature_k: Field }[] {
+  return useMemo(() => (f.frames ?? []).map((fr) => 'q' in fr
+    ? { time_s: fr.time_s, temperature_k: decodeFrame(fr, f.cells[0], f.cells[1]) }
+    : fr), [f.frames, f.cells])
+}
+
 function TransientView({ f }: { f: SpatialResult }) {
-  const frames = f.frames ?? []
+  const frames = useFrames(f)
   const s = transientStats(f)
   const tu = timeUnit(f.time?.duration_s ?? frames[frames.length - 1]?.time_s ?? 1)
   const tfmt = (t: number) => `${fmt(t / tu.k, tu.digits)} ${tu.unit}`
@@ -454,7 +470,7 @@ function TransientView({ f }: { f: SpatialResult }) {
     ['Lumped at peak', `${degC(s.lumped_temperature_k)} °C (plate mean ${s.mean_k - s.lumped_temperature_k >= 0 ? '+' : ''}${fmt(s.mean_k - s.lumped_temperature_k, 2)} K)`],
     ['Final max / mean', `${degC(s.final_max_k)} / ${degC(s.final_mean_k)} °C`],
     ['Largest mean − lumped', `${s.max_mean_minus_lumped_k >= 0 ? '+' : ''}${fmt(s.max_mean_minus_lumped_k, 2)} K at ${tfmt(s.max_deviation_time_s)}`],
-    ['Time steps', `${f.time!.field_steps} × ${fmt(f.time!.field_step_s, f.time!.field_step_s < 1 ? 2 : 0)} s${f.time!.field_step_s > f.time!.lumped_step_s ? ` (lumped ${fmt(f.time!.lumped_step_s, f.time!.lumped_step_s < 1 ? 2 : 0)} s)` : ''}`],
+    ['Time steps', stepsText(f.time!)],
     ['Energy balance', `${s.energy_balance_error.toExponential(1)} rel. (worst step)`],
   ]
   return (
@@ -478,7 +494,7 @@ function TransientView({ f }: { f: SpatialResult }) {
           series={[
             { label: 'Plate max', values: (f.series?.max_k ?? []).map((v) => v - C0), color: 'var(--color-danger)' },
             { label: 'Plate mean', values: (f.series?.mean_k ?? []).map((v) => v - C0), color: 'var(--color-accent)' },
-            { label: 'Lumped node', values: (f.series?.lumped_k ?? []).map((v) => v - C0), color: 'var(--color-fg-muted)', dashed: true },
+            { label: 'Lumped node', values: (f.series?.lumped_k ?? []).map((v) => v - C0), color: 'var(--color-fg)', dashed: true, z: 1, halo: true },
           ]} />
         <p className="mt-0.5 text-[11px] text-fg-subtle">Click the chart to show that time on the map.</p>
       </div>

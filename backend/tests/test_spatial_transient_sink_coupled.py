@@ -9,7 +9,7 @@ from thermolab.engine.runner import run_steady, run_transient
 from thermolab.engine.solver import TransientSettings, solve_transient
 from thermolab.engine.spatial import SpatialError, spatial_analysis
 from thermolab.engine.spatial_coupled import coupled_transient_spatial_analysis
-from thermolab.engine.spatial_transient import transient_spatial_analysis
+from thermolab.engine.spatial_transient import decode_frame, transient_spatial_analysis
 
 
 @pytest.fixture(scope="module")
@@ -50,7 +50,8 @@ def test_sink_long_run_approaches_the_steady_field(hid):
     r = transient_spatial_analysis(p, f"heatsink:{hid}", 40)
     s = spatial_analysis(p, run_steady(p), f"heatsink:{hid}", 40)
     assert r["plane_axes"] == s["plane_axes"] and r["cells"] == s["cells"]
-    Tt = np.array(r["frames"][-1]["temperature_k"], float)
+    nx, ny = r["cells"]
+    Tt = decode_frame(r["frames"][-1], ny, nx)
     Ts = np.array(s["temperature_k"], float)
     assert np.max(np.abs(Tt - Ts)) < 0.05
     assert r["stats"]["energy_balance_error"] < 1e-8
