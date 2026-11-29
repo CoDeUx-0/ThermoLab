@@ -346,7 +346,7 @@ function CutoutsSection({ c, set }: { c: Component; set: (fn: (x: Component) => 
       })}
       {cuts.length > 0 && (
         <p className={`text-xs tabular-nums ${area < 0.05 * full ? 'text-danger' : 'text-fg-muted'}`}>
-          Solid area {fmt(area * 1e6, 0)} of {fmt(full * 1e6, 0)} mm² ({fmt((100 * area) / full, 1)} %). May extend past the edge for notches and cut corners. The 3D block model is not available for parts with cut-outs.
+          Solid area {fmt(area * 1e6, 0)} of {fmt(full * 1e6, 0)} mm² ({fmt((100 * area) / full, 1)} %). May extend past the edge for notches and cut corners. Cut-outs go through the full thickness, in the 2D plate and the 3D block field alike.
         </p>
       )}
     </Section>

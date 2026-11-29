@@ -18,6 +18,14 @@ faces:
     cell holding several layers gets their series average across the layers and parallel average along
     them, so the through-stack resistance of every cell is exact.
 
+Cut-outs (through z, engine.outline): the part's plan outline is rasterised exactly as for the 2D plate (a
+cell column is solid when at least half of it is, 6 x 6 sub-samples) and extruded through every z layer;
+removed cells leave the system (fv3d active mask). Hole and notch walls convect to the lumped air with the
+lumped h of the `cutouts` face, rescaled so the staircase wall conductance equals the lumped value (as the
+plate model). Contacts, convection, heat input patches, heated layers and the volumetric source act only on
+remaining material; every exchange keeps its lumped total, and the heat capacity is that of the remaining
+cells.
+
 Reported per footprint: mean and maximum of the face cell layer under it, and its rise over the block
 mean. Output is the 3D field plus planar slices (top and bottom cell layers, mid-height layer, and
 vertical sections through the hot spot) for display.
@@ -30,7 +38,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from ..model import Project
-from . import fv2d, fv3d
+from . import fv2d, fv3d, outline
 from .enclosure import _box, cavity_size, resolve_materials, sink_box
 
 TOL = 1e-7
@@ -156,9 +164,6 @@ def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_ov
     node = f"component:{cid}"
     if node not in node_ids:
         raise Spatial3DError(f"{P.name}: no lumped result for this component")
-    if P.cutouts:
-        raise Spatial3DError(f"{P.name} has cut-outs, which the 3D block model does not represent yet; use the 2D "
-                             "plate model, or remove the cut-outs for a block estimate")
     if heat_input is not None and heat_input not in HEAT_INPUTS:
         raise Spatial3DError(f"heat input must be one of {', '.join(HEAT_INPUTS)}")
     powered = P.power_w > 0 if powered is None else powered
@@ -193,6 +198,31 @@ def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_ov
     nx, ny, nz = _grid3(L, cells_long, "xyz".index(stack_face[0]) if layers else None, t_res, budget)
     m = resolve_materials(project)[P.material_id]
     kbase, kdep = _k_fn(m, k_override)
+
+    # cut-outs: the plate outline mask (same rasterisation as the 2D plate), extruded through z
+    solid = outline.solid_fraction(P, nx, ny) if P.cutouts else None
+    act2 = solid >= 0.5 if solid is not None else None
+    if act2 is not None:
+        if not act2.any():
+            raise Spatial3DError(f"{P.name}: the cut-outs leave no solid cell on this grid; use more cells")
+        if fv2d._components(act2) > 1:
+            raise Spatial3DError(f"{P.name}: the block falls apart into separate pieces on this grid; each piece "
+                                 "needs its own model")
+
+    def plan_active(nx_, ny_):
+        """(ny_, nx_) solid cell columns: the fine grid's, or for the half grid re-derived from the solid fraction
+        (as the plate's grid estimate). None without cut-outs."""
+        if act2 is None:
+            return None
+        if (nx_, ny_) == (nx, ny):
+            return act2
+        sc = fv2d.coarsen(solid)
+        a = sc >= 0.5
+        return a if a.any() else sc >= sc.max()
+
+    def active3(nx_, ny_, nz_):
+        a = plan_active(nx_, ny_)
+        return None if a is None else np.broadcast_to(a[None], (nz_, ny_, nx_)).copy()
 
     def stack_profile(n_ax, values, body):
         """Per-cell average of a layer property along the stack axis (cells counted from the block origin),
@@ -240,6 +270,11 @@ def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_ov
         w = np.zeros((nz_, ny_, nx_))
         idx = np.moveaxis(w, [2 - ax, 2 - a1, 2 - a2], [0, 1, 2])
         idx[:] = F[:, None, None] * mk.T[None, :, :]
+        a3 = active3(nx_, ny_, nz_)
+        if a3 is not None:
+            w = w * a3  # the die is clipped by the cut-outs
+            if not w.sum() > 0:
+                raise Spatial3DError(f"{P.name}: the heated layer patch lies entirely over a cut-out")
         vcell = L[0] * L[1] * L[2] / (nx_ * ny_ * nz_)
         return power_w * w / (w.sum() * vcell)
 
@@ -257,10 +292,14 @@ def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_ov
     shell = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx, ny=ny, nz=nz, conductivity=lambda T: T)
     n_of = {"x": nx, "y": ny, "z": nz}
     l_of = {"x": L[0], "y": L[1], "z": L[2]}
+    act3 = active3(nx, ny, nz)
+    face_act = {f: (np.ones(fv3d.face_shape(shell, f)) if act3 is None else act3[fv3d._face_geom(shell, f)[0]].astype(float))
+                for f in fv3d.FACES}  # solid face cells (1) on each face
 
     def face_mask(face, rect):
+        """Fraction of each face cell inside `rect` (face coordinates), on remaining material only."""
         a1, a2 = [c for c in "xyz" if c != face[0]]
-        return fv2d.rect_mask(l_of[a1], l_of[a2], n_of[a1], n_of[a2], *rect)  # shape (n_a2, n_a1)
+        return fv2d.rect_mask(l_of[a1], l_of[a2], n_of[a1], n_of[a2], *rect) * face_act[face]  # shape (n_a2, n_a1)
 
     def cell_area(face):
         a1, a2 = [c for c in "xyz" if c != face[0]]
@@ -316,7 +355,8 @@ def block_setup(project: Project, cid: str, node_ids, cells_long: int = 60, k_ov
         heat_input=heat_input, powered=powered, heat_area_fraction=heat_area_fraction, t_res=t_res, budget=budget,
         nx=nx, ny=ny, nz=nz, material=m, k_override=k_override, kdep=kdep, make_k=make_k,
         heated_source=heated_source, rho_cp_cells=rho_cp_cells, face_mask=face_mask, cell_area=cell_area,
-        l_of=l_of, touching=touching, cover=cover, sink_face=sink_face, wall_gap=wall_gap)
+        l_of=l_of, touching=touching, cover=cover, sink_face=sink_face, wall_gap=wall_gap,
+        solid=solid, act2=act2, act3=act3, active3=active3, face_act=face_act, dropped=set())
 
 
 def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, power_w: float | None = None):
@@ -327,9 +367,9 @@ def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, 
     power_w = P.power_w if power_w is None else power_w
     nx, ny, nz = S.nx, S.ny, S.nz
     pp = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx, ny=ny, nz=nz, conductivity=S.make_k(nx, ny, nz),
-                           k_temperature_dependent=S.kdep)
-    cover, cell_area, touching = S.cover, S.cell_area, S.touching
-    surface = 2 * (L[0] * L[1] + L[1] * L[2] + L[0] * L[2])
+                           k_temperature_dependent=S.kdep, active=S.act3)
+    cover, cell_area, touching, face_act = S.cover, S.cell_area, S.touching, S.face_act
+    surface = sum(float(face_act[f].sum()) * cell_area(f) for f in fv3d.FACES)  # outer surface of the material
     footprints, uniform_named = [], []
     for e in edges:
         if node not in (e["a"], e["b"]):
@@ -343,10 +383,20 @@ def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, 
                 h, exposed = fc.get("h_w_m2k") or 0.0, fc.get("exposed_area_m2") or 0.0
                 if h <= 0 or exposed <= 0:
                     continue
+                if fc["face"] == "cutouts":  # hole and notch walls: lumped h, rescaled to the staircase wall area
+                    wall = _wall_area(S.act2, L) if S.act2 is not None else 0.0
+                    if wall > 0:
+                        pp.hole_h_w_m2k, pp.hole_temperature_k = h * exposed / wall, T[other]
+                    else:
+                        S.dropped.add("cut-out walls")
+                    continue
                 f = FACE_OF[fc["face"]]
-                free = np.clip(1.0 - cover[f], 0.0, 1.0)
+                free = np.clip(1.0 - cover[f], 0.0, 1.0) * face_act[f]
                 if free.sum() < 1e-12:
-                    free = np.ones_like(free)
+                    free = face_act[f].copy()
+                if free.sum() < 1e-12:  # the face is cut away entirely on this grid
+                    S.dropped.add(f"{fc['face']} face")
+                    continue
                 pp.loads.append(fv3d.FaceLoad(f"Convection, {fc['face']} face", f,
                                               h * free * exposed / (free.sum() * cell_area(f)), T[other]))
             continue
@@ -370,7 +420,7 @@ def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, 
             continue
         if G > 0:
             for f in fv3d.FACES:
-                pp.loads.append(fv3d.FaceLoad(e["label"], f, np.full(fv3d.face_shape(pp, f), G / surface), T[other]))
+                pp.loads.append(fv3d.FaceLoad(e["label"], f, face_act[f] * (G / surface), T[other]))
             uniform_named.append(e["label"])
     vol = L[0] * L[1] * L[2]
     if S.powered and S.heated is not None:
@@ -379,18 +429,31 @@ def block_problem(S: SimpleNamespace, edges: list[dict], T: dict, labels: dict, 
         f = FACE_OF[S.heat_input]
         a1, a2 = [c for c in "xyz" if c != f[0]]
         mk = S.face_mask(f, _patch(S.l_of[a1], S.l_of[a2], S.heat_area_fraction))
+        if not mk.sum() > 0:
+            raise Spatial3DError(f"{P.name}: the heated area on the {S.heat_input} face lies entirely over a cut-out")
         pp.fluxes.append(fv3d.FaceFlux(f"Heat input ({S.heat_input} face)", f,
                                        power_w * mk / (mk.sum() * cell_area(f))))
         pp.source_w_m3 = None
+    elif S.act3 is not None:  # volumetric source over the remaining material
+        pp.source_w_m3 = S.act3 * (power_w / (S.act3.sum() * vol / (nx * ny * nz)))
     else:
         pp.source_w_m3 = np.full((nz, ny, nx), power_w / vol)
     return pp, footprints, uniform_named
+
+
+def _wall_area(act2: np.ndarray, L) -> float:
+    """Staircase hole / notch wall area of the extruded plan mask (inside the grid)."""
+    ny, nx = act2.shape
+    fx, fy = fv2d.wall_faces(act2)
+    return (fx * L[1] / ny + fy * L[0] / nx) * L[2]
 
 
 def coarse_problem(S: SimpleNamespace, pp: fv3d.BlockProblem, power_w: float | None = None) -> fv3d.BlockProblem:
     """The same problem on half the cells in each direction (for the grid-convergence estimate)."""
     L, nx, ny, nz = S.L, S.nx, S.ny, S.nz
     power_w = S.P.power_w if power_w is None else power_w
+    if S.act3 is not None:
+        return _coarse_cut(S, pp, power_w)
     return fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=nx // 2, ny=ny // 2, nz=nz // 2,
                              conductivity=S.make_k(nx // 2, ny // 2, nz // 2),
                              loads=[fv3d.FaceLoad(ld.name, ld.face, fv3d.coarsen_face(ld.g), ld.temperature_k) for ld in pp.loads],
@@ -398,6 +461,67 @@ def coarse_problem(S: SimpleNamespace, pp: fv3d.BlockProblem, power_w: float | N
                              source_w_m3=(S.heated_source(nx // 2, ny // 2, nz // 2, power_w) if S.powered and S.heated is not None
                                           else fv3d.coarsen3(pp.source_w_m3) if pp.source_w_m3 is not None else None),
                              k_temperature_dependent=S.kdep)
+
+
+def _coarse_cut(S: SimpleNamespace, pp: fv3d.BlockProblem, power_w: float) -> fv3d.BlockProblem:
+    """Half grid with cut-outs: the coarse outline is re-derived from the solid fraction (as the plate model),
+    and every face exchange, flux, source and the hole-wall conductance keep their fine-grid totals."""
+    L, nx, ny, nz = S.L, S.nx, S.ny, S.nz
+    cx, cy, cz = nx // 2, ny // 2, nz // 2
+    act_c = S.active3(cx, cy, cz)
+    shell = fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=cx, ny=cy, nz=cz, conductivity=lambda T: T)
+
+    def keep_face(a, face):
+        af = S.face_act[face]
+        afc = act_c[fv3d._face_geom(shell, face)[0]].astype(float)
+        c = fv3d.coarsen_face(np.where(af > 0, a, 0.0)) * afc
+        if np.isinf(c).any():
+            return np.where(afc > 0, c, 0.0)
+        tf, tc = float((a * af).sum()), float(c.sum()) * 4
+        return c * (tf / tc) if tc > 0 else c
+
+    src = None
+    if pp.source_w_m3 is not None:
+        if S.powered and S.heated is not None:
+            src = S.heated_source(cx, cy, cz, power_w)
+        else:
+            src = fv3d.coarsen3(pp.source_w_m3 * S.act3) * act_c
+            tf, tc = float((pp.source_w_m3 * S.act3).sum()), float(src.sum()) * 8
+            src = src * (tf / tc) if tc > 0 else src
+    wf = _wall_area(S.act2, L)
+    wc = _wall_area(act_c[0], L)
+    return fv3d.BlockProblem(lx=L[0], ly=L[1], lz=L[2], nx=cx, ny=cy, nz=cz, conductivity=S.make_k(cx, cy, cz),
+                             loads=[fv3d.FaceLoad(ld.name, ld.face, keep_face(ld.g, ld.face), ld.temperature_k) for ld in pp.loads],
+                             fluxes=[fv3d.FaceFlux(fl.name, fl.face, keep_face(fl.q, fl.face)) for fl in pp.fluxes],
+                             source_w_m3=src, k_temperature_dependent=S.kdep, active=act_c,
+                             hole_h_w_m2k=pp.hole_h_w_m2k * wf / wc if wc > 0 else 0.0,
+                             hole_temperature_k=pp.hole_temperature_k)
+
+
+def _rows(a: np.ndarray, d: int | None = None) -> list:
+    """2D array as nested lists, NaN (removed cells) as None; optionally rounded to `d` decimals."""
+    a = np.asarray(a, float)
+    if d is not None:
+        a = np.round(a, d)
+    if np.isfinite(a).all():
+        return a.tolist()
+    return [[None if not np.isfinite(v) else float(v) for v in row] for row in a]
+
+
+def across_axis(F: np.ndarray, act: np.ndarray | None, axis: int) -> float:
+    """Largest temperature difference across the block along `axis` (0 = x, 1 = y, 2 = z; arrays are [z, y, x])
+    between the last and the first solid cell of every line through the material."""
+    ax = 2 - axis
+    if act is None:
+        return float(np.max(np.abs(np.take(F, -1, axis=ax) - np.take(F, 0, axis=ax))))
+    n = F.shape[ax]
+    any_ = act.any(axis=ax)
+    first = np.argmax(act, axis=ax)
+    last = n - 1 - np.argmax(np.flip(act, axis=ax), axis=ax)
+    lo = np.take_along_axis(F, np.expand_dims(first, ax), axis=ax).squeeze(ax)
+    hi = np.take_along_axis(F, np.expand_dims(last, ax), axis=ax).squeeze(ax)
+    d = np.abs(hi - lo)[any_]
+    return float(d.max()) if d.size else 0.0
 
 
 def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 60,
@@ -431,16 +555,21 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
     if not sol.converged:
         warnings.append("The conductivity iteration did not converge; the field is not valid.")
     cp = coarse_problem(S, pp)
-    cs = fv3d.solve_block(cp, initial_k=T[node])
-    d = float(np.max(np.abs(fv3d.coarsen3(sol.T) - cs.T)))
+    try:
+        cs = fv3d.solve_block(cp, initial_k=T[node])
+    except ValueError as exc:
+        raise Spatial3DError(f"{P.name} (grid estimate on half the cells): {exc}") from exc
+    diff = np.abs(fv3d.coarsen3(sol.T) - cs.T)
+    d = float(np.nanmax(diff)) if np.isfinite(diff).any() else 0.0
     grid = {"coarse_cells": [nx // 2, ny // 2, nz // 2], "max_difference_k": d, "estimated_error_k": d / 3}
     if d / 3 > 0.5:
         warnings.append(f"Estimated discretisation error {d / 3:.2f} K: increase the number of cells.")
 
-    Tm = sol.T
-    mean = float(Tm.mean())
+    Tm = sol.T  # NaN in removed (cut-out) cells
+    Tz = np.nan_to_num(Tm, nan=0.0)
+    mean = float(np.nanmean(Tm))
     lumped = T[node]
-    layer = {"zmin": Tm[0], "zmax": Tm[-1], "ymin": Tm[:, 0, :], "ymax": Tm[:, -1, :], "xmin": Tm[:, :, 0], "xmax": Tm[:, :, -1]}
+    layer = {"zmin": Tz[0], "zmax": Tz[-1], "ymin": Tz[:, 0, :], "ymax": Tz[:, -1, :], "xmin": Tz[:, :, 0], "xmax": Tz[:, :, -1]}
     out_fp = []
     for fp in footprints:
         num = den = 0.0
@@ -468,22 +597,23 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
                 notes.append(f"{abs(q):.2f} W leaves through the {fp['name']} contact in the 3D model vs "
                              f"{abs(fp['lumped_heat_in_w']):.2f} W in the lumped model ({100 * rel:+.0f} %).")
 
-    k_, j_, i_ = np.unravel_index(int(np.argmax(Tm)), Tm.shape)
+    k_, j_, i_ = np.unravel_index(int(np.nanargmax(Tm)), Tm.shape)
     hot = [lo[0] + float(sol.x[i_]), lo[1] + float(sol.y[j_]), lo[2] + float(sol.z[k_])]
-    span = float(Tm.max() - Tm.min())
+    t_max, t_min = float(np.nanmax(Tm)), float(np.nanmin(Tm))
+    span = t_max - t_min
     die = None
     if P.power_w > 0 and heated is not None:
         src = pp.source_w_m3 > 0
         die = {"name": layers[heated].get("name") or "heated layer", "max_k": float(Tm[src].max()),
-               "mean_k": float((Tm * pp.source_w_m3).sum() / pp.source_w_m3.sum())}
+               "mean_k": float((Tz * pp.source_w_m3).sum() / pp.source_w_m3.sum())}
         tj = T.get(f"junction:{cid}")
         die["lumped_junction_k"] = tj
         notes.append(f"Heated layer ({die['name']}): maximum {die['max_k'] - C0:.1f} °C, power-weighted mean "
                      f"{die['mean_k'] - C0:.1f} °C" + (f"; the lumped junction (case + P·R_jc) is {tj - C0:.1f} °C." if tj else "."))
     if span > 1.0:
         notes.append(f"Temperature varies by {span:.1f} K inside {P.name}; the lumped model uses one temperature "
-                     f"({lumped - C0:.1f} °C). " + (f"The hottest point is {Tm.max() - lumped:+.1f} K from it."
-                     if abs(Tm.max() - lumped) >= 0.05 else "The hottest point is at that temperature."))
+                     f"({lumped - C0:.1f} °C). " + (f"The hottest point is {t_max - lumped:+.1f} K from it."
+                     if abs(t_max - lumped) >= 0.05 else "The hottest point is at that temperature."))
     if abs(mean - lumped) > max(0.5, 0.05 * span):
         notes.append(f"The block mean ({mean - C0:.1f} °C) differs from the lumped {P.name} temperature "
                      f"({lumped - C0:.1f} °C) by {mean - lumped:+.1f} K.")
@@ -491,7 +621,8 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
     def sl(id_, label, arr, axes, origin, size, xs, ys, face):
         return {"id": id_, "label": label, "plane_axes": list(axes), "origin_m": [float(origin[0]), float(origin[1])],
                 "size_m": [float(size[0]), float(size[1])], "cells": [int(arr.shape[1]), int(arr.shape[0])],
-                "x_m": xs.tolist(), "y_m": ys.tolist(), "temperature_k": arr.tolist(), "face": face}
+                "x_m": xs.tolist(), "y_m": ys.tolist(), "temperature_k": _rows(arr), "face": face,
+                "removed_cells": int(np.isnan(arr).sum())}
 
     slices = [
         sl("top", "Top cell layer", Tm[-1], "xy", (lo[0], lo[1]), (L[0], L[1]), sol.x, sol.y, "zmax"),
@@ -501,8 +632,7 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
         sl("yz", f"Section y–z through the hot spot (x = {hot[0] * 1e3:.1f} mm)", Tm[:, :, i_], "yz", (lo[1], lo[2]), (L[1], L[2]), sol.y, sol.z, None),
     ]
     thin = int(np.argmin(L))  # temperature difference across the thinnest dimension
-    across = {0: Tm[:, :, -1] - Tm[:, :, 0], 1: Tm[:, -1, :] - Tm[:, 0, :], 2: Tm[-1] - Tm[0]}[thin]
-    through = float(np.max(np.abs(across)))
+    through = across_axis(Tm, S.act3, thin)
     patch_txt = ("" if heat_area_fraction >= 1 else
                  f" over a centred patch of {100 * heat_area_fraction:.0f} % of the face area (same aspect ratio)")
     if layers:
@@ -549,6 +679,16 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
         warnings.append(f"{P.name} has a junction-to-case resistance but its heat is modelled as a volumetric source: "
                         "the body then carries heat that in reality bypasses it through the case reference surface, "
                         "which overstates internal gradients.")
+    if P.cutouts:
+        assumptions.append(
+            f"{len(P.cutouts)} cut-out(s) through the part: the plan outline is rasterised as for the 2D plate (cell "
+            "columns at least half cut out are removed, a staircase outline) and extruded through the full height. "
+            "Hole and notch walls convect to the internal air with the lumped h of the cut-out walls, rescaled so the "
+            "wall conductance equals the lumped value; contacts, convection, the heat input and the heat source act "
+            "only on remaining material, each keeping its lumped total.")
+    if S.dropped:
+        warnings.append("No solid cell is left on this grid for: " + ", ".join(sorted(S.dropped))
+                        + "; that lumped exchange is left out of the field. Use more cells.")
     top = slices[0]
     return {
         "type": "spatial", "model": "block",
@@ -561,17 +701,20 @@ def block_analysis(project: Project, steady: dict, cid: str, cells_long: int = 6
         "plane_axes": top["plane_axes"], "origin_m": top["origin_m"], "size_m": top["size_m"],
         "thickness_m": L[2], "cells": [nx, ny], "cells_3d": [nx, ny, nz],
         "x_m": top["x_m"], "y_m": top["y_m"], "temperature_k": top["temperature_k"],
+        "removed_cells": int((~S.act2).sum()) if S.act2 is not None else 0,  # plan cell columns removed (through z)
         "slices": slices, "heat_input": heat_input if P.power_w > 0 else None,
         "layers": layers, "heat_area_fraction": heat_area_fraction, "heated_layer": die,
         "stats": {
-            "min_k": float(Tm.min()), "max_k": float(Tm.max()), "mean_k": mean,
+            "min_k": t_min, "max_k": t_max, "mean_k": mean,
             "hotspot_m": hot[:2], "hotspot_3d_m": hot, "lumped_temperature_k": lumped, "mean_minus_lumped_k": mean - lumped,
             "through_thickness_max_k": through, "thinnest_axis": "xyz"[thin],
             "energy_balance_error": sol.energy_balance_error, "iterations": sol.iterations,
-            "heat_in_w": sol.source_w + sum(sol.flux_heat_w) + sum(max(0.0, -q) for q in sol.load_heat_w),
+            "heat_in_w": sol.source_w + sum(sol.flux_heat_w) + sum(max(0.0, -q) for q in sol.load_heat_w)
+                         + max(0.0, -sol.hole_heat_w),
         },
         "exchanges": _merge([(ld.name, q) for ld, q in zip(pp.loads, sol.load_heat_w)]
-                            + [(fl.name, -q) for fl, q in zip(pp.fluxes, sol.flux_heat_w)]),
+                            + [(fl.name, -q) for fl, q in zip(pp.fluxes, sol.flux_heat_w)]
+                            + ([("Cut-out walls", sol.hole_heat_w)] if pp.hole_h_w_m2k > 0 else [])),
         "footprints": out_fp,
         "grid_convergence": grid,
         "assumptions": assumptions, "warnings": warnings, "notes": notes,

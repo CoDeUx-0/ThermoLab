@@ -189,8 +189,13 @@ def test_cutouts_round_trip_and_report(client):
     assert run["result"]["removed_cells"] > 0
     rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": run["id"]})
     assert rep.status_code == 200 and "Cut-out cells removed" in rep.text
-    bad = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "model": "block"})
-    assert bad.status_code == 422
+    block = client.post(f"/api/projects/{pid}/spatial", json={"target": "component:pcb", "cells_long": 40, "model": "block"})
+    assert block.status_code == 201, block.text  # cut-outs extrude through the 3D block
+    b = block.json()["result"]
+    assert b["model"] == "block" and b["removed_cells"] > 0
+    assert any(v is None for row in b["slices"][0]["temperature_k"] for v in row)
+    rep = client.get(f"/api/projects/{pid}/runs/{steady['id']}/report", params={"spatial": block.json()["id"]})
+    assert rep.status_code == 200 and "Cut-out cell columns removed" in rep.text
 
 
 def test_transient_spatial_run_requires_current_transient_run(client):

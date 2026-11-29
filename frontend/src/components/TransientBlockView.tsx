@@ -39,18 +39,22 @@ export function TransientBlockView({ f }: { f: SpatialResult }) {
   const grid = fr?.slices?.[sid] ?? null
   const view = useMemo<SpatialResult | null>(() => {
     if (!meta || !grid) return null
-    let best = -Infinity, bi = 0, bj = 0
-    grid.forEach((row, j) => row.forEach((v, i) => { if (v > best) { best = v; bi = i; bj = j } }))
+    let best = -Infinity, bi = 0, bj = 0, removed = 0
+    grid.forEach((row, j) => row.forEach((v, i) => {
+      if (v === null) removed++ // cut-out cell
+      else if (v > best) { best = v; bi = i; bj = j }
+    }))
     const fps = meta.face ? transientFootprints(f).flatMap((p) => ((p as unknown as { faces?: { face: string; rect_m: [number, number, number, number] }[] }).faces ?? [])
       .filter((x) => x.face === meta.face).map((x) => ({ ...p, rect_m: x.rect_m }))) : []
-    return { ...f, ...meta, temperature_k: grid, removed_cells: 0, footprints: fps as unknown as SpatialResult['footprints'],
+    return { ...f, ...meta, temperature_k: grid, removed_cells: removed, footprints: fps as unknown as SpatialResult['footprints'],
       stats: { ...f.stats, min_k: lo, max_k: hi, hotspot_m: [meta.origin_m[0] + meta.x_m[bi], meta.origin_m[1] + meta.y_m[bj]] } }
   }, [f, meta, grid, lo, hi])
   if (!fr || !view || !meta || !grid) return <p className="text-xs text-fg-muted">No frames in this result.</p>
   const times = f.times_s ?? []
   const nearest = (t: number) => frames.reduce((b, x, k) => (Math.abs(x.time_s - t) < Math.abs(frames[b].time_s - t) ? k : b), 0)
-  const frMax = Math.max(...Object.values(fr.slices ?? {}).flatMap((g) => g.flat()))
-  const sliceMax = Math.max(...grid.flat())
+  const solid = (g: (number | null)[][]) => g.flat().filter((v): v is number => v !== null) // cut-out cells are null
+  const frMax = Math.max(...Object.values(fr.slices ?? {}).flatMap(solid))
+  const sliceMax = Math.max(...solid(grid))
   const h = s.hotspot_3d_m
   const die = f.heated_layer
   const items: [string, string][] = [
