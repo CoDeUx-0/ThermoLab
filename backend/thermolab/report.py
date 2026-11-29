@@ -31,6 +31,42 @@ def _tag(kind):
             "lib": '<span class="tag lib">Library</span>'}[kind]
 
 
+# Light-paper equivalents of the DESIGN.md semantic tokens (the app's are tuned for its dark panels). Every value
+# reaches at least 4.5:1 on the white report background, so 10 px series labels in these colours pass WCAG 2.2 AA
+# for text, and the 1.5 px lines pass the 3:1 non-text minimum with margin (ratios are checked in the tests).
+REPORT_COLORS = {
+    "accent": "#2563eb",  # 5.17:1
+    "danger": "#dc2626",  # 4.83:1
+    "ok": "#047857",      # 5.48:1 (was #059669, 3.77:1)
+    "warn": "#b45309",    # 5.02:1 (was #d97706, 3.19:1)
+    "info": "#0e7490",    # 5.36:1 (was #0891b2, 3.68:1)
+    "violet": "#7c3aed",  # 5.70:1
+    "pink": "#be185d",    # 6.04:1
+    "muted": "#4b5563",   # 7.56:1, the lumped / reference curves
+}
+CHART_PALETTE = [REPORT_COLORS[k] for k in ("accent", "danger", "ok", "warn", "violet", "info", "pink", "muted")]
+
+
+def number_sections(html: str) -> str:
+    """Numbers the report's headings in document order, so they are always consecutive whichever optional
+    sections are present: `<h2>§. ` is a main section (1, 2, …) and `<h2>§§. ` a sub-section of the main section
+    before it (9a, 9b, …). Each heading gets a matching anchor id (sec-9a)."""
+    import re
+    main, sub = 0, 0
+
+    def rep(m):
+        nonlocal main, sub
+        if m.group(1) == "§":
+            main, sub = main + 1, 0
+            num = str(main)
+        else:
+            sub += 1
+            num = f"{main}{chr(96 + sub)}"
+        return f"<h2 id='sec-{num}'>{num}. "
+
+    return re.sub(r"<h2>(§§?)\. ", rep, html)
+
+
 def render_report(run: dict, transient: dict | None = None, spatial: dict | None = None,
                   transient_spatial: dict | None = None) -> str:
     p = run["project_snapshot"]
@@ -55,14 +91,14 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
         return _wrap(p["name"], "".join(parts))
 
     # 1. Project information
-    h("<section><h2>1. Project information</h2>")
+    h("<section><h2>§. Project information</h2>")
     h(_table(["Field", "Value"], [["Name", escape(p["name"])], ["Description", escape(p.get("description") or "—")],
                                   ["Project id", f"<code>{escape(p['id'])}</code>"], ["Schema version", str(p["schema_version"])]]))
     h("</section>")
 
     # 2. Design configuration
     s = enc["size_m"]
-    h("<section><h2>2. Design configuration</h2><h3>Enclosure " + _tag("in") + "</h3>")
+    h("<section><h2>§. Design configuration</h2><h3>Enclosure " + _tag("in") + "</h3>")
     h(_table(["External size (mm)", "Wall thickness (mm)", "Wall material", "Outer emissivity"],
              [[f"{mm(s['x'])} × {mm(s['y'])} × {mm(s['z'])}", mm(enc["wall_thickness_m"]), escape(enc["material_id"]),
                _n(enc.get("outer_emissivity")) if enc.get("outer_emissivity") is not None else "material default"]]))
@@ -121,7 +157,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
     h("</section>")
 
     # 3. Material properties
-    h("<section><h2>3. Material properties " + _tag("lib") + "</h2>")
+    h("<section><h2>§. Material properties " + _tag("lib") + "</h2>")
     h(_table(["Material", "k (W/m·K)", "ρ (kg/m³)", "cp (J/kg·K)", "ε", "Basis", "Source"],
              [[escape(m["name"]), f"{m['conductivity_w_mk']:g}" + (" (k(T) table)" if m.get("conductivity_table") else ""),
                f"{m['density_kg_m3']:g}", f"{m['specific_heat_j_kgk']:g}", _n(m.get("emissivity")),
@@ -129,7 +165,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
     h("</section>")
 
     # 4. Boundary conditions
-    h("<section><h2>4. Boundary conditions " + _tag("in") + "</h2>")
+    h("<section><h2>§. Boundary conditions " + _tag("in") + "</h2>")
     h(_table(["Quantity", "Value"], [
         ["Ambient temperature", f"{_c(env['ambient_temperature_k'])} °C"],
         ["Radiation surroundings", f"{_c(env['surroundings_temperature_k'])} °C" if env.get("surroundings_temperature_k") else "equal to ambient"],
@@ -142,7 +178,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
     h("</section>")
 
     # 5-7. Equations, methodology, solver
-    h("""<section><h2>5. Governing equations</h2><ul class='eq'>
+    h("""<section><h2>§. Governing equations</h2><ul class='eq'>
 <li>Conduction (Fourier, 1-D): Q = −kA dT/dx, R<sub>cond</sub> = L/(kA)</li>
 <li>Convection (Newton): Q = hA(T<sub>s</sub> − T<sub>f</sub>), R<sub>conv</sub> = 1/(hA), h = Nu·k/L</li>
 <li>Radiation (Stefan–Boltzmann): Q = εσA(T<sub>s</sub><sup>4</sup> − T<sub>sur</sub><sup>4</sup>), temperatures in K</li>
@@ -154,11 +190,11 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
 <li>Transient (lumped): C<sub>i</sub> dT<sub>i</sub>/dt = Q<sub>i</sub> − Σ<sub>j</sub> G<sub>ij</sub>(T<sub>i</sub> − T<sub>j</sub>), C = ρ c<sub>p</sub> V</li>
 </ul></section>""")
     sv = r["solver"]
-    h("<section><h2>6. Simulation methodology</h2><p>The enclosure is discretised into a lumped thermal-resistance "
+    h("<section><h2>§. Simulation methodology</h2><p>The enclosure is discretised into a lumped thermal-resistance "
       f"network of {sv['unknowns']} unknown nodes and {sv['conductors']} conductors (components, internal air, inner "
       "and outer surface of each wall face, ambient and radiation boundaries). Convection coefficients are evaluated "
       "from published correlations at the film temperature; nonlinear terms are resolved iteratively.</p></section>")
-    h("<section><h2>7. Solver configuration</h2>")
+    h("<section><h2>§. Solver configuration</h2>")
     h(_table(["Setting", "Value"], [["Method", escape(sv["method"])], ["Tolerance", f"{sv['tolerance_k']:g} K"],
                                     ["Max iterations", str(sv["max_iterations"])], ["Relaxation", f"{sv['relaxation']:g}"],
                                     ["Iterations used", str(sv["iterations"])], ["Converged", "yes" if sv["converged"] else "NO"],
@@ -168,7 +204,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
 
     # 8-9. Results
     sm = r["summary"]
-    h("<section><h2>8. Results " + _tag("calc") + "</h2>")
+    h("<section><h2>§. Results " + _tag("calc") + "</h2>")
     h(_table(["Quantity", "Value"], [
         ["Total heat generated", f"{sm['total_heat_w']:.3f} W"], ["Heat removed at boundaries", f"{sm['heat_removed_w']:.3f} W"],
         ["Energy balance error", f"{sm['energy_balance_error']:.2e}"], ["Internal air temperature", f"{_c(sm['air_temperature_k'])} °C"],
@@ -179,7 +215,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
     h(_table(["Path", "Mechanism", "Heat (W)", "Share"],
              [[escape(x["label"]), x["mechanism"], f"{x['heat_w']:.3f}", f"{100 * x['heat_w'] / sm['total_heat_w']:.1f} %" if sm["total_heat_w"] else "—"]
               for x in sorted(r["heat_removal"], key=lambda x: -x["heat_w"])]))
-    h("</section><section><h2>9. Component-level results " + _tag("calc") + "</h2>")
+    h("</section><section><h2>§. Component-level results " + _tag("calc") + "</h2>")
     h("<p class='small'>Component temperatures are lumped body (case) estimates. Junction temperatures are shown only "
       "where a junction-to-case resistance was supplied. No spatial temperature field is computed.</p>")
     h(_table(["Component", "Power (W)", "Case (°C)", "Junction (°C)", "Rise over ambient (K)", "Limit (°C)", "Margin (K)", "Status"],
@@ -190,7 +226,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
     h("</section>")
 
     if r.get("heat_sinks"):
-        h("<section><h2>9a. Heat-sink results " + _tag("calc") + "</h2>")
+        h("<section><h2>§§. Heat-sink results " + _tag("calc") + "</h2>")
         h("<p class='small'>Base temperature is the single sink node. h is the channel-averaged coefficient from the "
           "fin-channel correlation named in the regime; the resistance chain runs from the source through the interface, "
           "base conduction and spreading to the fins and into the fluid.</p>")
@@ -211,7 +247,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
 
     a = r.get("airflow") or {}
     if a.get("status") == "ok":
-        h("<section><h2>9b. Airflow " + _tag("calc") + "</h2>")
+        h("<section><h2>§§. Airflow " + _tag("calc") + "</h2>")
         rows = [["Inlet air density", f"{a['rho_inlet_kg_m3']:.4f} kg/m³"],
                 ["Vent effective area Σ Cd φ A", f"{a['vent_effective_area_m2'] * 1e6:.1f} mm²"],
                 ["System coefficient C (Δp = C V̇²)", f"{a['system_coefficient_pa_s2_m6']:.4g} Pa·s²/m⁶"],
@@ -232,7 +268,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
 
     if transient and transient["result"]["status"] == "converged":
         tr = transient["result"]
-        h(f"<section><h2>9c. Transient response " + _tag("calc") + f"</h2><p class='small'>Run {escape(transient['label'])}: "
+        h(f"<section><h2>§§. Transient response " + _tag("calc") + f"</h2><p class='small'>Run {escape(transient['label'])}: "
           f"{tr['solver']['method']}, Δt = {tr['solver']['time_step_s']:g} s, duration {tr['solver']['duration_s']:g} s.</p>")
         h(_svg_plot(tr))
         h(_table(["Node", "Final (°C)", "Peak (°C)", "Time to limit (s)", "Time to threshold (s)"],
@@ -244,16 +280,19 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
         h(_spatial_section(spatial))
 
     if transient_spatial and transient_spatial["result"]["status"] == "converged":
-        h(_transient_field_section(transient_spatial, run))
+        if transient_spatial["result"].get("model") == "block":
+            h(_transient_block_section(transient_spatial, run))
+        else:
+            h(_transient_field_section(transient_spatial, run))
 
     # 10. Observations — derived only from computed values
-    h("<section><h2>10. Engineering observations " + _tag("calc") + "</h2><ul>")
+    h("<section><h2>§. Engineering observations " + _tag("calc") + "</h2><ul>")
     for line in observations(r):
         h(f"<li>{escape(line)}</li>")
     h("</ul></section>")
 
     # 11. Assumptions & limitations
-    h("<section><h2>11. Assumptions and limitations</h2><ul>")
+    h("<section><h2>§. Assumptions and limitations</h2><ul>")
     for a in r["assumptions"]:
         h(f"<li>{escape(a)}</li>")
     h("</ul>")
@@ -261,7 +300,7 @@ def render_report(run: dict, transient: dict | None = None, spatial: dict | None
         h("<h3>Solver and model messages</h3>")
         h(_table(["Severity", "Message"], [[i["severity"], escape(i["message"])] for i in r["issues"]], "small"))
     h("</section>")
-    return _wrap(p["name"], "".join(parts))
+    return _wrap(p["name"], number_sections("".join(parts)))
 
 
 def observations(r: dict) -> list[str]:
@@ -301,9 +340,12 @@ def _svg_plot(tr: dict, peak: tuple[float, float, str] | None = None, label: str
     allv = [v for s in series for v in s["temperature_k"]]
     lo, hi = min(allv) - C0, max(allv) - C0
     hi = hi + (hi - lo) * 0.05 + 1e-9
-    tx = lambda x: pad + (W - pad - 10) * x / t[-1]
+    # direct labels sit in a column right of the plot, so line ends, the peak mark and the labels never collide
+    names = [sl["label"] if len(sl["label"]) <= 30 else sl["label"][:29] + "…" for sl in series]
+    right = W - (max(len(n) for n in names) * LABEL_CHAR_W + 14)
+    tx = lambda x: pad + (right - pad) * x / t[-1]
     ty = lambda y: H - 25 - (H - 35) * ((y - C0) - lo) / (hi - lo)
-    colors = ["#2563eb", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0891b2", "#be185d", "#4b5563"]
+    colors = CHART_PALETTE
     lines = []
     col = [s.get("color") or colors[i % len(colors)] for i, s in enumerate(series)]
     # end labels at the final values, pushed apart so they never overlap (≥ 11 px)
@@ -315,25 +357,26 @@ def _svg_plot(tr: dict, peak: tuple[float, float, str] | None = None, label: str
         pts = " ".join(f"{tx(x):.1f},{ty(y):.1f}" for x, y in zip(t, s["temperature_k"]))
         dash = f" stroke-dasharray='{s['dash']}'" if s.get("dash") else ""
         lines.append(f"<polyline fill='none' stroke='{col[i]}' stroke-width='1.5'{dash} points='{pts}'/>")
-        lines.append(f"<text x='{W - 8}' y='{ly[i]:.1f}' text-anchor='end' font-size='10' fill='{col[i]}' paint-order='stroke' "
-                     f"stroke='#fff' stroke-width='3'>{escape(s['label'])}</text>")
+        lines.append(f"<text x='{right + 6:.1f}' y='{ly[i] + 3:.1f}' font-size='10' fill='{col[i]}'>"
+                     f"<title>{escape(s['label'])}</title>{escape(names[i])}</text>")
     if peak:
         px, py = tx(peak[0]), ty(peak[1])
-        anchor = "end" if px > W * 0.6 else "start"
+        anchor = "end" if px > right * 0.6 else "start"
         dx = -7 if anchor == "end" else 7
         lines.append(f"<circle cx='{px:.1f}' cy='{py:.1f}' r='4' fill='#fff' stroke='#16181d' stroke-width='1.5'/>"
-                     f"<text x='{px + dx:.1f}' y='{py + 16 if anchor == 'end' else max(py - 6, 12):.1f}' text-anchor='{anchor}' font-size='10' fill='#16181d' "
+                     f"<text x='{px + dx:.1f}' y='{max(py - 8, 12):.1f}' text-anchor='{anchor}' font-size='10' fill='#16181d' "
                      f"paint-order='stroke' stroke='#fff' stroke-width='3'>{escape(peak[2])}</text>")
     ticks = "".join(f"<text x='{pad - 4}' y='{ty(v + C0) + 3:.1f}' text-anchor='end' font-size='10'>{v:.0f}</text>"
                     for v in _nice_ticks(lo, hi))
     return (f"<svg viewBox='0 0 {W} {H}' width='100%' role='img' aria-label='{escape(label)}'>"
-            f"<line x1='{pad}' y1='{H - 25}' x2='{W - 10}' y2='{H - 25}' stroke='#999'/>"
-            f"<line x1='{pad}' y1='10' x2='{pad}' y2='{H - 25}' stroke='#999'/>{ticks}"
-            f"<text x='{(W + pad) / 2}' y='{H - 5}' text-anchor='middle' font-size='10'>Time (s), 0 – {t[-1]:g}</text>"
+            f"<line x1='{pad}' y1='{H - 25}' x2='{right:.1f}' y2='{H - 25}' stroke='#6b7280'/>"
+            f"<line x1='{pad}' y1='10' x2='{pad}' y2='{H - 25}' stroke='#6b7280'/>{ticks}"
+            f"<text x='{(right + pad) / 2:.1f}' y='{H - 5}' text-anchor='middle' font-size='10'>Time (s), 0 – {t[-1]:g}</text>"
             f"<text x='10' y='{H / 2}' font-size='10' transform='rotate(-90 10 {H / 2})' text-anchor='middle'>°C</text>"
             + "".join(lines) + "</svg>")
 
 
+LABEL_CHAR_W = 6.0  # conservative mean advance of a 10 px sans-serif glyph, in SVG units
 THERMAL_STOPS = ["#2b4c9b", "#2f86c9", "#3fb8a8", "#a8d05a", "#f2c14e", "#ef7d3c", "#d9342b"]  # DESIGN.md thermal scale
 
 
@@ -353,7 +396,7 @@ def _spatial_section(run: dict) -> str:
     st, g = s["stats"], s["grid_convergence"]
     block = s.get("model") == "block"
     cells = " × ".join(str(c) for c in (s["cells_3d"] if block else s["cells"]))
-    out = [f"<section><h2>9d. Spatial temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
+    out = [f"<section><h2>§§. Spatial temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
            f"<p class='small'>Run {escape(run['label'])} · {'3D block' if block else '2D plate'} · {escape(s['method'])} · "
            f"{cells} cells · boundary conditions from steady run <code>{escape(s['base_run_id'])}</code>.</p>"]
     if block:
@@ -378,12 +421,8 @@ def _spatial_section(run: dict) -> str:
         rows.append(["Cut-out cells removed", f"{s['removed_cells']} of {s['cells'][0] * s['cells'][1]}"])
     if block:
         rows.append([f"Through-thickness difference, max across {st['thinnest_axis']} (K)", f"{st['through_thickness_max_k']:.2f}"])
-        hi = s.get("heat_input")
-        frac = s.get("heat_area_fraction", 1.0)
         die = s.get("heated_layer")
-        rows.append(["Heat input", "none" if hi is None else "volumetric" if hi == "volume" and not die else
-                     (f"heated layer ({escape(die['name'])})" if die else f"{hi} face")
-                     + (f", centred patch {100 * frac:.0f} % of the face" if frac < 1 else "")])
+        rows.append(["Heat input", _heat_input_text(s)])
         if die:
             rows.append(["Heated layer max / power-weighted mean (°C)", f"{_c(die['max_k'])} / {_c(die['mean_k'])}"])
             if die.get("lumped_junction_k"):
@@ -393,13 +432,8 @@ def _spatial_section(run: dict) -> str:
         ["Estimated discretisation error (K)", _n(err, "{:.3f}") + (f" (vs {' × '.join(str(c) for c in g['coarse_cells'])} cells)" if g.get("coarse_cells") else "")],
     ]
     out.append(_table(["Quantity", "Value"], rows))
-    if block and s.get("layers"):
-        out.append(f"<h3>Internal layers (from the {escape(s['heat_input'] or '')} face inward)</h3>")
-        out.append(_table(["Layer", "Thickness (mm)", "k (W/m·K)", "Heat"],
-                          [[escape(ly.get("name") or f"Layer {i + 1}"), f"{ly['thickness_m'] * 1e3:.3g}",
-                            f"{ly['k_w_mk']:g}", "generated here" if ly.get("heated") else ""]
-                           for i, ly in enumerate(s["layers"])]
-                          + [["Component material (remainder)", "", "", ""]]))
+    if block:
+        out.append(_layers_table(s))
     if s["footprints"]:
         body = "part" if block else "plate"
         out.append("<h3>Footprints</h3>")
@@ -427,8 +461,80 @@ def _spatial_section(run: dict) -> str:
                            for c in cp["components"]]))
     for n in s["notes"] + s["warnings"]:
         out.append(f"<p class='small'>{escape(n)}</p>")
-    out.append("<h3>Sub-model assumptions</h3><ul>" + "".join(f"<li>{escape(a)}</li>" for a in s["assumptions"]) + "</ul>")
-    out.append("</section>")
+    out.append(_assumptions(s) + "</section>")
+    return "".join(out)
+
+
+def _heat_input_text(s: dict) -> str:
+    hi, frac, die = s.get("heat_input"), s.get("heat_area_fraction", 1.0), s.get("heated_layer")
+    return ("none" if hi is None else "volumetric" if hi == "volume" and not die else
+            (f"heated layer ({escape(die['name'])})" if die else f"{escape(hi)} face")
+            + (f", centred patch {100 * frac:.0f} % of the face" if frac < 1 else ""))
+
+
+def _layers_table(s: dict) -> str:
+    if not s.get("layers"):
+        return ""
+    return (f"<h3>Internal layers (from the {escape(s['heat_input'] or '')} face inward)</h3>"
+            + _table(["Layer", "Thickness (mm)", "k (W/m·K)", "Heat"],
+                     [[escape(ly.get("name") or f"Layer {i + 1}"), f"{ly['thickness_m'] * 1e3:.3g}",
+                       f"{ly['k_w_mk']:g}", "generated here" if ly.get("heated") else ""]
+                      for i, ly in enumerate(s["layers"])]
+                     + [["Component material (remainder)", "", "", ""]]))
+
+
+def _assumptions(s: dict) -> str:
+    return "<h3>Sub-model assumptions</h3><ul>" + "".join(f"<li>{escape(a)}</li>" for a in s["assumptions"]) + "</ul>"
+
+
+def _curve(label: str, values_k: list[float], role: str, dash: bool = False) -> dict:
+    """One series for _svg_plot, coloured by a REPORT_COLORS role."""
+    return {"label": label, "temperature_k": values_k, "final_k": values_k[-1], "role": "x",
+            "color": REPORT_COLORS[role], **({"dash": "5 3"} if dash else {})}
+
+
+def _transient_head(run: dict, steady: dict, model: str, cells: list[int]) -> list[str]:
+    s = run["result"]
+    out = [f"<section><h2>§§. Transient temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
+           f"<p class='small'>Run {escape(run['label'])} · {model} · {escape(s['method'])} · "
+           f"{' × '.join(str(c) for c in cells)} cells · boundary conditions from transient run "
+           f"<code>{escape(s['base_run_id'])}</code>, re-solved step by step.</p>"]
+    if run.get("input_hash") and run["input_hash"] != steady.get("input_hash"):
+        out.append("<p class='notice'>This transient field was computed from a different project state than the "
+                   "steady run reported above (input hashes differ). Compare the two with care.</p>")
+    return out
+
+
+def _transient_error_rows(s: dict) -> list[list[str]]:
+    st, g, tc = s["stats"], s["grid_convergence"], s.get("time_convergence") or {}
+    terr, gerr = tc.get("estimated_error_k"), g.get("estimated_error_k")
+    if terr is None:
+        terr_txt = "— (not estimated: too few field steps)"
+    else:
+        terr_txt = f"{terr:.3f}" + (f" (vs Δt = {tc['compared_step_s']:g} s)" if tc.get("compared_step_s") else "")
+    return [
+        ["Energy balance error (worst step)", f"{st['energy_balance_error']:.1e}"],
+        ["Estimated discretisation error (K)", _n(gerr, "{:.3f}")
+         + (f" (vs {' × '.join(str(c) for c in g['coarse_cells'])} cells)" if g.get("coarse_cells") else "")],
+        ["Estimated time-step error (K)", terr_txt],
+    ]
+
+
+def _transient_tail(s: dict, block: bool = False) -> str:
+    out = []
+    if s["footprints"]:
+        out.append("<h3>Footprints</h3>")
+        out.append(_table(["Part"] + (["Face"] if block else []) + ["Peak max (°C)", "At time (s)", "Peak mean (°C)",
+                                                                    "Final mean (°C)"],
+                          [[escape(f["name"])]
+                           + ([", ".join(FACE_NAMES.get(ff["face"], ff["face"]) for ff in f.get("faces", []))] if block else [])
+                           + [_c(f["peak_max_k"]), _n(f["peak_time_s"], "{:g}"), _c(f["peak_mean_k"]),
+                              _c(f["final_mean_k"])] for f in s["footprints"]]))
+    for n in s.get("warnings", []):
+        out.append(f"<p class='notice'>{escape(n)}</p>")
+    for n in s.get("notes", []):
+        out.append(f"<p class='small'>{escape(n)}</p>")
+    out.append(_assumptions(s) + "</section>")
     return "".join(out)
 
 
@@ -451,23 +557,13 @@ def _frame_grid(result: dict, i: int) -> list[list[float | None]]:
 
 def _transient_field_section(run: dict, steady: dict) -> str:
     s = run["result"]
-    st, g, tm = s["stats"], s["grid_convergence"], s["time"]
-    tc = s.get("time_convergence") or {}
+    st, tm = s["stats"], s["time"]
     t, ser = s["times_s"], s["series"]
-    out = [f"<section><h2>9e. Transient temperature field: {escape(s['name'])} " + _tag("calc") + "</h2>"
-           f"<p class='small'>Run {escape(run['label'])} · 2D plate · {escape(s['method'])} · "
-           f"{' × '.join(str(c) for c in s['cells'])} cells · boundary conditions from transient run "
-           f"<code>{escape(s['base_run_id'])}</code>, re-solved step by step.</p>"]
-    if run.get("input_hash") and run["input_hash"] != steady.get("input_hash"):
-        out.append("<p class='notice'>This transient field was computed from a different project state than the "
-                   "steady run reported above (input hashes differ). Compare the two with care.</p>")
+    out = _transient_head(run, steady, "2D plate", s["cells"])
     # time chart: plate max / mean and the lumped node, peak marked
-    curves = [{"label": "Plate max", "temperature_k": ser["max_k"], "final_k": ser["max_k"][-1], "role": "x",
-               "color": "#2563eb"},
-              {"label": "Plate mean", "temperature_k": ser["mean_k"], "final_k": ser["mean_k"][-1], "role": "x",
-               "color": "#dc2626"},
-              {"label": "Lumped node", "temperature_k": ser["lumped_k"], "final_k": ser["lumped_k"][-1], "role": "x",
-               "color": "#4b5563", "dash": "5 3"}]
+    # same roles as the app chart (DESIGN.md): max danger, mean accent, lumped muted and dashed
+    curves = [_curve("Plate max", ser["max_k"], "danger"), _curve("Plate mean", ser["mean_k"], "accent"),
+              _curve("Lumped node", ser["lumped_k"], "muted", dash=True)]
     peak_txt = f"peak {_c(st['max_k'])} °C at {st['peak_time_s']:g} s"
     out.append("<h3>Plate temperature versus time</h3>")
     out.append(_svg_plot({"times_s": t, "series": curves}, peak=(st["peak_time_s"], st["max_k"], peak_txt),
@@ -505,11 +601,6 @@ def _transient_field_section(run: dict, steady: dict) -> str:
                                 label=f"{cap}: temperature field of {s['name']} on the shared scale")
                    + "</figure>")
     out.append("</div>")
-    terr, gerr = tc.get("estimated_error_k"), g.get("estimated_error_k")
-    if terr is None:
-        terr_txt = "— (not estimated: too few field steps)"
-    else:
-        terr_txt = f"{terr:.3f}" + (f" (vs Δt = {tc['compared_step_s']:g} s)" if tc.get("compared_step_s") else "")
     rows = [
         ["Duration / lumped step / field step (s)", f"{tm['duration_s']:g} / {tm['lumped_step_s']:g} / {tm['field_step_s']:g}"],
         ["Field steps", str(tm["field_steps"])],
@@ -520,28 +611,95 @@ def _transient_field_section(run: dict, steady: dict) -> str:
     ]
     if s.get("removed_cells"):
         rows.append(["Cut-out cells removed", f"{s['removed_cells']} of {s['cells'][0] * s['cells'][1]}"])
-    rows += [
-        ["Energy balance error (worst step)", f"{st['energy_balance_error']:.1e}"],
-        ["Estimated discretisation error (K)", _n(gerr, "{:.3f}")
-         + (f" (vs {' × '.join(str(c) for c in g['coarse_cells'])} cells)" if g.get("coarse_cells") else "")],
-        ["Estimated time-step error (K)", terr_txt],
-    ]
+    rows += _transient_error_rows(s)
     out.append(_table(["Quantity", "Value"], rows))
-    if s["footprints"]:
-        out.append("<h3>Footprints</h3>")
-        out.append(_table(["Part", "Peak max (°C)", "At time (s)", "Peak mean (°C)", "Final mean (°C)"],
-                          [[escape(f["name"]), _c(f["peak_max_k"]), _n(f["peak_time_s"], "{:g}"), _c(f["peak_mean_k"]),
-                            _c(f["final_mean_k"])] for f in s["footprints"]]))
-    for n in s.get("warnings", []):
-        out.append(f"<p class='notice'>{escape(n)}</p>")
-    for n in s.get("notes", []):
-        out.append(f"<p class='small'>{escape(n)}</p>")
-    out.append("<h3>Sub-model assumptions</h3><ul>" + "".join(f"<li>{escape(a)}</li>" for a in s["assumptions"]) + "</ul>")
-    out.append("</section>")
+    out.append(_transient_tail(s))
     return "".join(out)
 
 
-def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg", label: str | None = None) -> str:
+def _hottest_cell(sl: dict) -> list[float] | None:
+    """Absolute plane coordinates (m) of the hottest cell of a slice (where the app puts its ring)."""
+    best = None
+    for j, row in enumerate(sl["temperature_k"]):
+        for i, v in enumerate(row):
+            if v is not None and (best is None or v > best[0]):
+                best = (v, i, j)
+    if best is None:
+        return None
+    return [sl["origin_m"][0] + sl["x_m"][best[1]], sl["origin_m"][1] + sl["y_m"][best[2]]]
+
+
+def _transient_block_section(run: dict, steady: dict) -> str:
+    """Transient 3D block field: chart of block max / mean, heated layer and lumped junction / body; the five
+    slices stored at the peak on one shared colour range; key statistics; warnings, notes and assumptions."""
+    s = run["result"]
+    st, tm = s["stats"], s["time"]
+    t, ser = s["times_s"], s["series"]
+    die = s.get("heated_layer")
+    out = _transient_head(run, steady, "3D block", s["cells_3d"])
+    # same roles as the app chart (DESIGN.md)
+    curves = [_curve("Block max", ser["max_k"], "danger"), _curve("Block mean", ser["mean_k"], "accent"),
+              _curve("Lumped node", ser["lumped_k"], "muted", dash=True)]
+    if ser.get("heated_max_k"):
+        curves.append(_curve(f"{(die or {}).get('name') or 'Heated layer'} max", ser["heated_max_k"], "warn"))
+    if ser.get("junction_k"):
+        curves.append(_curve("Lumped junction", ser["junction_k"], "info", dash=True))
+    peak_txt = f"peak {_c(st['max_k'])} °C at {st['peak_time_s']:g} s"
+    names = ", ".join(c["label"] for c in curves)
+    out.append("<h3>Block temperature versus time</h3>")
+    out.append(_svg_plot({"times_s": t, "series": curves}, peak=(st["peak_time_s"], st["max_k"], peak_txt),
+                         label=f"{s['name']}: {names} versus time, 0 to {t[-1]:g} s; {peak_txt}"))
+    # the five slices at the peak (sections through the peak hot spot), one colour range
+    sls = {v["id"]: v for v in s["slices"]}
+    vals = [x for v in sls.values() for row in v["temperature_k"] for x in row if x is not None]
+    lo, hi = min(vals), max(vals)
+    out.append(f"<h3>Slices at the peak, t = {st['peak_time_s']:g} s</h3><p class='small'>Shared colour scale for "
+               f"all slices: {_c(lo)} – {_c(hi)} °C. The vertical sections pass through the hottest cell at the peak; "
+               "the ring marks the hottest cell of each slice. Top and bottom layers are seen from above.</p>")
+    for row, width in ((("top", "mid", "bottom"), 200), (("xz", "yz"), 320)):
+        out.append("<div class='maps'>")
+        for sid in row:
+            v = sls.get(sid)
+            if v is None:
+                continue
+            fps = [{**f, **ff} for f in s["footprints"] for ff in f.get("faces", [])
+                   if v.get("face") and ff["face"] == v["face"]]
+            field = {**s, **v, "footprints": fps, "stats": {"min_k": lo, "max_k": hi, "hotspot_m": _hottest_cell(v)}}
+            out.append(f"<figure><figcaption>{escape(v['label'])}</figcaption>"
+                       + _svg_field(field, max_cols=60, width=width, gid=f"tg-tb-{sid}", max_h=180,
+                                    label=f"{v['label']} of {s['name']} at t = {st['peak_time_s']:g} s on the shared scale")
+                       + "</figure>")
+        out.append("</div>")
+    hx, hy, hz = st["hotspot_3d_m"]
+    rows = [
+        ["Duration / lumped step / field step (s)", f"{tm['duration_s']:g} / {tm['lumped_step_s']:g} / {tm['field_step_s']:g}"],
+        ["Field steps", str(tm["field_steps"])],
+        ["Peak block maximum (°C)", f"{_c(st['max_k'])} at t = {st['peak_time_s']:g} s"],
+        ["Hot spot at the peak (mm)", f"x {hx * 1e3:.1f}, y {hy * 1e3:.1f}, z {hz * 1e3:.1f}"],
+        ["Block mean / lumped node at the peak (°C)", f"{_c(st['mean_k'])} / {_c(st['lumped_temperature_k'])}"],
+        ["Final block max / mean / lumped (°C)",
+         f"{_c(st['final_max_k'])} / {_c(st['final_mean_k'])} / {_c(st['final_lumped_k'])}"],
+        ["Largest block mean − lumped (K)", f"{st['max_mean_minus_lumped_k']:+.2f} at t = {st['max_deviation_time_s']:g} s"],
+        [f"Through-thickness difference at the peak, max across {st['thinnest_axis']} (K)",
+         f"{st['through_thickness_max_k']:.2f}"],
+        ["Heat input", _heat_input_text(s)],
+        ["Heat into the part at the peak (W)", _n(st.get("heat_in_w"), "{:.3f}")],
+    ]
+    if die:
+        rows.append([f"Heated layer ({escape(die['name'])}) peak max (°C)",
+                     f"{_c(die['max_k'])} at t = {die['peak_time_s']:g} s; final {_c(die['final_max_k'])}"])
+        if die.get("lumped_junction_k") is not None:
+            rows.append(["Lumped junction peak, case + P·R_jc (°C)",
+                         f"{_c(die['lumped_junction_k'])} at t = {die['lumped_junction_peak_time_s']:g} s"])
+    rows += _transient_error_rows(s)
+    out.append(_table(["Quantity", "Value"], rows))
+    out.append(_layers_table(s))
+    out.append(_transient_tail(s, block=True))
+    return "".join(out)
+
+
+def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg", label: str | None = None,
+               max_h: float | None = None) -> str:
     """Heat map of the cell field (block-averaged to at most max_cols columns), footprint outlines and legend.
     The colour range is s["stats"]["min_k"]..["max_k"] (pass a shared range to compare maps)."""
     T = s["temperature_k"]
@@ -550,8 +708,9 @@ def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg",
     lx, ly = s["size_m"]
     W = width
     H = W * ly / lx
-    if H > 0.633 * width:
-        H = 0.633 * width
+    max_h = max_h or 0.633 * width  # tall parts: cap the height, narrow the map
+    if H > max_h:
+        H = max_h
         W = H * lx / ly
     lo, hi = s["stats"]["min_k"], s["stats"]["max_k"]
     span = max(hi - lo, 1e-9)
@@ -569,15 +728,27 @@ def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg",
             rects.append(f"<rect x='{i * cw:.2f}' y='{H - j * ch - hh:.2f}' width='{w + 0.3:.2f}' height='{hh + 0.3:.2f}' "
                          f"fill='{_thermal((v - lo) / span)}'/>")
     ox, oy = s["origin_m"]
-    outl = []
+    outl, keyed = [], []
     for f in s["footprints"]:
         x0, y0, x1, y1 = f["rect_m"]
         X0, X1 = (x0 - ox) / lx * W, (x1 - ox) / lx * W
         Y0, Y1 = H - (y1 - oy) / ly * H, H - (y0 - oy) / ly * H
+        # the label stays inside the footprint and the plate: a name that does not fit becomes a number,
+        # spelled out in the key under the map (and in the SVG title, for hover)
+        name = f["name"]
+        room = min(X1, W) - max(X0, 0) - 6
+        if len(name) * LABEL_CHAR_W > room:
+            keyed.append(name)
+            text = str(len(keyed))
+        else:
+            text = name
+        tw = len(text) * LABEL_CHAR_W
+        tx = max(3.0, min(max(X0, 0) + 3, W - 3 - tw))
+        ty = max(11.0, min(Y0 + 11, H - 3))
         outl.append(f"<rect x='{X0:.1f}' y='{Y0:.1f}' width='{X1 - X0:.1f}' height='{Y1 - Y0:.1f}' fill='none' "
                     f"stroke='#16181d' stroke-width='1' stroke-dasharray='4 2'/>"
-                    f"<text x='{X0 + 3:.1f}' y='{Y0 + 11:.1f}' font-size='10' fill='#16181d' paint-order='stroke' "
-                    f"stroke='#fff' stroke-width='3'>{escape(f['name'])}</text>")
+                    f"<text x='{tx:.1f}' y='{ty:.1f}' font-size='10' fill='#16181d' paint-order='stroke' "
+                    f"stroke='#fff' stroke-width='3'><title>{escape(name)}</title>{escape(text)}</text>")
     hot = ""
     if s["stats"].get("hotspot_m"):
         hx, hy = s["stats"]["hotspot_m"]
@@ -593,6 +764,9 @@ def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg",
     keys = (" · ○ hot spot" if hot else "") + (" · dashed: footprints" if outl else "")
     if narrow and keys:  # second caption line so it is not clipped
         keys = f"</text><text x='0' y='{H + 40}' font-size='10' fill='#5b616e'>{keys[3:]}"
+    fp_key = ("" if not keyed else
+              f"<p class='fpkey' style='max-width:{lg_x + 64:.0f}px'>Footprints: "
+              + "; ".join(f"<b>{k + 1}</b> {escape(n)}" for k, n in enumerate(keyed)) + "</p>")
     return (f"<svg viewBox='-4 -4 {lg_x + 64} {H + ((56 if keys else 44) if narrow else 30)}' width='{lg_x + 64:.0f}' style='max-width:100%;height:auto' role='img' "
             f"aria-label='{escape(label or 'Temperature field of ' + s['name'])}, {_c(lo)} to {_c(hi)} °C'>"
             f"<defs><linearGradient id='{gid}' x1='0' y1='1' x2='0' y2='0'>{stops}</linearGradient></defs>"
@@ -601,7 +775,7 @@ def _svg_field(s: dict, max_cols: int = 80, width: float = 600, gid: str = "tg",
             f"<rect x='{lg_x}' y='0' width='12' height='{H:.1f}' fill='url(#{gid})'/>{ticks}"
             f"<text x='{lg_x}' y='{H + 14}' font-size='10'>°C</text>"
             f"<text x='0' y='{H + (28 if W < 320 else 14)}' font-size='10' fill='#5b616e'>{a0} →  {lx * 1e3:.1f} mm × {a1} ↑ {ly * 1e3:.1f} mm"
-            + keys + "</text></svg>")
+            + keys + "</text></svg>" + fp_key)
 
 
 def _nice_ticks(lo, hi, n=5):
@@ -636,5 +810,5 @@ table.small td{{font-size:12px}} .small{{font-size:12px;color:var(--mute)}}
 .tag{{font-size:10px;font-weight:600;padding:1px 6px;border-radius:3px;vertical-align:middle;margin-left:6px;letter-spacing:.03em}}
 .tag.in{{background:#eef2ff;color:#3730a3}} .tag.calc{{background:#ecfdf5;color:#065f46}} .tag.lib{{background:#f3f4f6;color:#374151}}
 .st{{font-weight:600}} .st.exceeded{{color:#b91c1c}} .st.approaching{{color:#b45309}} .st.ok{{color:#047857}}
-ul.eq li{{margin:3px 0}} .maps{{display:flex;flex-wrap:wrap;gap:12px}} figure{{margin:0}} figcaption{{font-size:12px;font-weight:600;margin-bottom:4px}} @media print{{body{{margin:0;max-width:none}} section{{break-inside:avoid-page}}}}
+ul.eq li{{margin:3px 0}} .maps{{display:flex;flex-wrap:wrap;gap:12px}} figure{{margin:0}} figcaption{{font-size:12px;font-weight:600;margin-bottom:4px}} .fpkey{{font-size:11px;color:var(--mute);margin:2px 0 0}} @media print{{body{{margin:0;max-width:none}} section{{break-inside:avoid-page}}}}
 </style></head><body>{body}</body></html>"""

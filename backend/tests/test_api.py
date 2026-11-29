@@ -324,7 +324,11 @@ def test_report_includes_transient_field(client):
     assert client.get(url, params={"transient": tr["id"], "transient_spatial": steady_field["id"]}).status_code == 400
     # the steady `spatial` behaviour is unchanged alongside
     both = client.get(url, params={"spatial": steady_field["id"], "transient": tr["id"], "transient_spatial": field["id"]})
-    assert "9d. Spatial temperature field" in both.text and "9e. Transient temperature field" in both.text
+    assert "9c. Transient response" in both.text and "9d. Spatial temperature field" in both.text
+    assert "9e. Transient temperature field" in both.text
+    # without the steady field the transient field moves up to 9d: numbering stays consecutive
+    assert "9d. Transient temperature field" in client.get(url, params={"transient": tr["id"],
+                                                                         "transient_spatial": field["id"]}).text
 
 
 def test_report_transient_field_with_cutouts(client):

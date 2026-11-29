@@ -182,7 +182,7 @@ on the same finite-volume operator as §2.1, with backward Euler: (A + C/Δt) T�
 
 The corrected component peaks (and their times) come from the lumped transient with the converged resistances (`run_transient(project, extra_resistance)`), and are compared per component with the stored transient run, with limit status on the component's limit basis. The stored run is not modified. On the demo (one hour, fan off at 30 min, 60 cells, 300 field steps) the iteration converges in 3 rounds (last change 0.3 %): R = 3.54 K/W under the CPU and 7.66 K/W under the VRM (steady two-way: 3.47 and 8.00 K/W). CPU junction peak 131.1 → 153.5 °C (+22.4 K), VRM 125.6 → 148.0 °C (+22.4 K), board −5.5 K; all peaks at the end of the run. A constant R cannot represent the early, storage-dominated part of the response exactly; the fit is weighted towards the high-heat periods that set the peaks. Each round is a full transient field run (about 13 s on the demo).
 
-**Not covered.** 3D blocks: see §2.6. k(T) is evaluated at the previous step (one linear solve per step). Transient fields of boards, plates and heat-sink bases are in the HTML report (section 9e); transient 3D blocks are not yet.
+**Not covered.** 3D blocks: see §2.6. k(T) is evaluated at the previous step (one linear solve per step). Transient fields of boards, plates and heat-sink bases are in the HTML report (a sub-section of section 9; sub-sections are numbered consecutively, so its letter depends on which optional sections precede it).
 
 ### 2.6 Transient 3D block fields (`fv3d.step_block`, `spatial3d_transient.py`)
 
@@ -202,6 +202,7 @@ on the 3D operator of §2.3, with backward Euler: (A + C/Δt) Tⁿ⁺¹ = b + C/
 - **Runtime.** Demo power transistor, 5,400 s at 1 s, 200 field steps, fine + coarse + 2Δt runs: ≈ 20 s at 20k cells (with or without a tab / attach / die stack), ≈ 95 s at 60k cells.
 - **Error estimates.** Grid: the same run on half the cells in each direction (Richardson, difference / 3). Time step: the same grid at twice the field step.
 - **Outputs.** Times, plus block max / mean / min and the lumped node at every field step. With a heated layer, also its maximum and the lumped junction history. Then the peak, its time and 3D hot spot, and up to 21 frames (always including the peak). Each frame holds the top, mid and bottom cell layers and the x–z / y–z sections through the peak hot spot, rounded to 1 mK. Per-footprint histories and the worst per-step energy balance complete the result.
+- **Report.** The HTML report includes the block as a section 9 sub-section: block max / mean, the lumped node and, with a heated layer, its maximum and the lumped junction versus time (peak marked); the five slices at the peak on one shared colour range; peak, final and hot-spot statistics, the through-thickness difference, heat input, grid and time-step errors, energy balance, per-footprint peaks, warnings, notes and assumptions.
 
 **Not covered.** Cut-outs (as in §2.3), two-way coupling, and k(T) within a step (it is evaluated at the previous step).
 
